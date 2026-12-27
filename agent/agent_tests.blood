@@ -1,0 +1,86 @@
+namespace vavrik
+
+test "a batch is all or nothing, and errors name the line" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        small_song()?
+        let d = opened("/song")?
+        obey_all(mut d, "pitch 2.0-3 2\nmood all shy   % quiet\nword 2.2 ま\n")?
+        let s = spans(d.tune.pages[0])
+        assert s.len() == 3 && d.tune.pages[0].entries.len() >= 3
+        let why = ""
+        obey_all(mut d, "pitch all 1\npitch 99 1\n") catch { Unreadable { why: w } => why = w }
+        assert why.contains("line 2") && why.contains("Nothing was saved")
+        assert std.sys.Fs.read_text("/song/lead.txt")? == SCORE
+    } }
+}
+
+test "edits by text save, change the rev, and undo exactly" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        small_song()?
+        let curve = std.sys.Fs.read_text("/song/lead.curve")?
+        let rev = rev_of(opened("/song")?.home)
+        assert edit_by_text(["do", "/song", "--dry", "pitch all 1"])? == 0 && std.sys.Fs.read_text("/song/lead.txt")? == SCORE
+        assert edit_by_text(["do", "/song", "--if", rev.clone(), "pitch all 1"])? == 0
+        let one = std.sys.Fs.read_text("/song/lead.txt")?
+        assert one != SCORE && rev_of(opened("/song")?.home) != rev
+        let refused = false
+        let _ = edit_by_text(["do", "/song", "--if", rev.clone(), "pitch all 1"]) catch { _ => {
+            refused = true
+            1u8
+        } }
+        assert refused && std.sys.Fs.read_text("/song/lead.txt")? == one
+        assert edit_by_text(["do", "/song", "delete all"])? == 0
+        step_back("/song")?
+        assert std.sys.Fs.read_text("/song/lead.txt")? == one
+        step_back("/song")?
+        assert std.sys.Fs.read_text("/song/lead.txt")? == SCORE && std.sys.Fs.read_text("/song/lead.curve")? == curve
+        assert rev_of(opened("/song")?.home) == rev
+    } }
+}
+
+test "a new song starts empty and takes notes" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        new_song("/new", "")?
+        assert edit_by_text(["do", "/new", "note 1 A2 0.4 la", "note 1.4 C3 0.6 la", "mood all plain"])? == 0
+        let d = opened("/new")?
+        let s = spans(d.tune.pages[0])
+        assert s.len() == 2 && (s[0].at - 1.0).abs() < 0.001 && (s[0].len - 0.4).abs() < 0.001 && s[1].midi == 48.0
+        assert notes_text(d, 1.0, 1.2).contains("A2") && phrases_text(d).contains("2 notes A2..C3")
+    } }
+}
+
+test "problems are found before singing" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        new_song("/new", "")?
+        let d = opened("/new")?
+        obey_all(mut d, "note 1 E4 0.4 la\nnote 1.43 A2 0.3 la\nbreath 0.6\n")?
+        let (text, bad) = problems(d)
+        assert bad == 0 && text.contains("high") && text.contains("hole") && text.contains("rule")
+    } }
+}
+
+test "a pitch is measured to a few hundredths of a semitone" {
+    let x = tone_at(220.0, 48000)
+    assert ((pitch_at(x, 0.5, 58.5) ?? 0.0) - 57.0).abs() < 0.03
+    assert pitch_at(Vec.filled(48000, 0.0f32), 0.5, 57.0).is_none()
+}
+
+test "settings change only their own lines, and nonsense is refused" {
+    let mix = "% mine\nbacking b.wav -1\ntrack lead t 0 0\ntrack above l 0 0\noffset 2\nlevel 1 2\n"
+    let o = set_mix(set_mix(set_mix(set_mix(mix, words_of("voice lead m"))?, words_of("throat 16.5"))?, words_of("remove track above"))?, words_of("remove level"))?
+    assert o == "% mine\nbacking b.wav -1\ntrack lead m 0 0\noffset 2\nthroat 16.5\n"
+    let refused: u64 = 0
+    for l in ["voice nobody m", "voice lead nonsense", "loudness 3", "throat", "remove offset"] { let _ = set_mix(mix, words_of(l)) catch { _ => {
+        refused += 1
+        ""
+    } } }
+    assert refused == 5
+}
+
+test "the tone of his high notes is a choice per song" {
+    let mix = "% mine\ntrack lead m 0 0\nthroat 16.5\n"
+    assert with_round(mix, 0.0) == mix
+    assert with_round(mix, 0.5) == "${mix}round 0.50\n"
+    assert with_round("${mix}round 0.50\n", 0.0) == mix
+    assert with_round("round 1\n$mix", 1.0) == "round 1\n$mix"
+}

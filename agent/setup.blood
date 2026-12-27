@@ -1,0 +1,97 @@
+namespace vavrik
+
+// What a song needs besides notes: his voice, the music, and what was measured from another singer.
+
+/// Changes lines of mix.txt; everything else in it stays as it was.
+priv fn set_mix(mix: str, w: Vec<str>) -> str fails { Unreadable } {
+    let gone = w[0] == "remove"
+    let voice = w[0] == "voice" && w.len() == 3
+    let key = if gone && w.len() > 1 { w[1].clone() } else { w[0].clone() }
+    if !gone && !voice && !(among("|offset|length|gentle|clear|studio|round|life|flesh|flow|throat|", key) && w.len() == 2) { fail typo("cannot set `${joined_words(w, 0, w.len())}`; `vavrik guide` lists what can be set") }
+    if gone && !among("|level|length|gentle|clear|track|", key) { fail typo("cannot remove `$key`") }
+    if gone && key == "track" && w.len() != 3 { fail typo("remove which track?") }
+    let o = ""
+    let hit = false
+    for l in mix.lines() {
+        let v = words_of(l)
+        let same = !v.is_empty() && (if voice { v[0] == "track" && v.len() > 2 && v[1] == w[1] } else if gone && key == "track" { v[0] == "track" && v.len() > 1 && v[1] == w[2] } else { v[0] == key })
+        if !same {
+            o.push("$l\n")
+            continue
+        }
+        hit = true
+        if gone { continue }
+        if voice {
+            v[2] = w[2].clone()
+            o.push("${joined_words(v, 0, v.len())}\n")
+        } else { o.push("$key ${w[1]}\n") }
+    }
+    if !hit && !gone {
+        if voice { fail typo("there is no track `${w[1]}`") }
+        o.push("$key ${w[1]}\n")
+    }
+    let m = parse_mix(o)?
+    for t in m.tracks { let _ = voice_of(t, m)? }
+    o
+}
+
+/// Puts other music behind him. The old file stays.
+priv fn set_music(dir: str, mix: str, from: str) -> str needs { std.sys.Fs } fails { Unreadable, std.sys.IoError } {
+    let _ = wav_read(std.sys.Fs.read(from)?)?
+    let name = "backing.wav"
+    let k: u64 = 1
+    while std.sys.Fs.exists("$dir/$name")? {
+        k += 1
+        name = "backing-$k.wav"
+    }
+    let _ = std.sys.Fs.copy_file(from, "$dir/$name")?
+    let o = ""
+    let hit = false
+    for l in mix.lines() {
+        let v = words_of(l)
+        if v.len() == 3 && v[0] == "backing" {
+            o.push("backing $name ${v[2]}\n")
+            hit = true
+        } else { o.push("$l\n") }
+    }
+    if hit { o } else { "backing $name 0\n$o" }
+}
+
+/// Changes a song's settings: all of them, or none.
+priv fn set_up(dir: str, wishes: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { Unreadable, std.sys.IoError, std.Malformed } {
+    let was = std.sys.Fs.read_text("$dir/mix.txt")?
+    let mix = was.clone()
+    let music = ""
+    for l in wishes {
+        let w = words_of(l)
+        if w.is_empty() { continue }
+        if w[0] == "backing" { music = l.trim()[7..l.trim().len()].trim().clone() } else { mix = set_mix(mix, w)? }
+    }
+    if music.len() > 0 { mix = set_music(dir, mix, music)? }
+    if mix == was { return }
+    keep_old(dir)?
+    std.sys.Fs.write_atomic("$dir/mix.txt", mix)?
+}
+
+/// Writes guide.txt: his own notes, with how loud the other singer was on each, and that singer's overall tone.
+priv fn guide_text(d: Desk, singer: Stereo, verses: Vec<f64>) -> str {
+    let o = "% When each syllable starts and ends, its verse, and how loud the measured singer was.\nstart ${fixed(d.home.offset, 4)}\ntone"
+    for v in bands(singer) { o.push(" ${fixed(v, 4)}") }
+    o.push("\n")
+    let x = middle(singer)
+    for s in spans(d.tune.pages[0]) {
+        let a = s.at + d.home.offset
+        let b = s.end() + d.home.offset
+        let nth: u64 = 1
+        for v in verses { if v > verses[0] && v <= a + 0.02 { nth += 1 } }
+        let sum = 0.0
+        let n: u64 = 0
+        for i in (most(a, 0.0) * RATE).to_u64()..std.num.min((most(b, 0.0) * RATE).to_u64(), x.len()) {
+            sum += x[i].to_f64() * x[i].to_f64()
+            n += 1
+        }
+        let loud = 10.0 * (sum / most(n.to_f64(), 1.0) + 0.000000001).log10()
+        o.push("${fixed(a, 4)} ${fixed(b, 4)} $nth ${fixed(loud, 3)}\n")
+    }
+    o
+}

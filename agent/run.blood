@@ -1,0 +1,170 @@
+namespace vavrik
+
+// The agent's commands. Each prints what matters and returns 0 done, 1 refused or problems, 2 wrong usage.
+
+priv const AGENT: str = "|guide|show|do|undo|hear|check|song|record|new|set|measure|band|"
+
+priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(s) catch { _ => {} } }
+
+priv fn agent(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    try { return carry_out(a)? } catch {
+        Unreadable { why } => std.sys.Stdio.eprintln("refused: $why")
+        std.sys.IoError { path, kind: _ } => std.sys.Stdio.eprintln("refused: cannot use `$path`. Does it exist?")
+        _ => std.sys.Stdio.eprintln("refused: a file is not UTF-8 text")
+    }
+    1
+}
+
+priv fn wrong_usage(line: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: vavrik $line\n`vavrik guide` explains everything.")
+    2
+}
+
+priv fn opened(dir: str) -> Desk needs { std.sys.Fs } fails { Unreadable } {
+    if !(std.sys.Fs.exists("$dir/mix.txt") catch { _ => false }) { fail typo("`$dir` is not a song: it has no mix.txt. `vavrik new` makes one") }
+    open_desk(dir)?
+}
+
+priv fn carry_out(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Unreadable, std.sys.IoError, std.Malformed } {
+    let n = a.len()
+    match a[0] {
+        "guide" => say(if n == 2 && a[1] == "band" { BAND_GUIDE } else { GUIDE })
+        "band" => {
+            if n != 2 && !(n == 3 && a[2] == "apart") { return wrong_usage("band SONG [apart]") }
+            let _ = opened(a[1])?
+            say(band_song(a[1], n == 3)?)
+            say("${a[1]}/band.wav\n")
+        }
+        "show" => {
+            if n != 2 && n != 4 { return wrong_usage("show SONG [FROM TO]") }
+            let d = opened(a[1])?
+            if n == 2 { say(phrases_text(d)) } else {
+                let s = notes_text(d, decimal(a[2])?, decimal(a[3])?)
+                say(if s.is_empty() { "nothing starts there\n" } else { s })
+            }
+            say("rev ${rev_of(d.home)}\n")
+        }
+        "do" => return edit_by_text(a)?
+        "undo" => {
+            if n != 2 { return wrong_usage("undo SONG") }
+            let before = opened(a[1])?
+            step_back(before.home.dir)?
+            let d = opened(a[1])?
+            say("${difference(before, d)}rev ${rev_of(d.home)}\n")
+        }
+        "check" => {
+            if n != 2 { return wrong_usage("check SONG") }
+            let d = opened(a[1])?
+            let (text, bad) = problems(d)
+            say(if text.is_empty() { "no problems found\n" } else { text })
+            return if bad > 0 { 1 } else { 0 }
+        }
+        "hear" => {
+            if n != 5 { return wrong_usage("hear SONG FROM TO OUTDIR") }
+            let d = opened(a[1])?
+            let from = decimal(a[2])? - d.home.offset
+            let to = decimal(a[3])? - d.home.offset
+            if to <= from { fail typo("the passage ends before it begins") }
+            if std.sys.Fs.exists("${a[4]}/mix.txt")? && !std.sys.Fs.exists("${a[4]}/.passage")? { fail typo("${a[4]} is a song; choose another folder for the passage") }
+            std.sys.Fs.make_dir_all(a[4])?
+            std.sys.write_text("${a[4]}/.passage", "")?
+            let (zero, len) = write_bit(d.home, d.tune, from, to, a[4])?
+            if d.home.backing.len() > 0 { write_part("${d.home.dir}/${d.home.backing}", zero + d.home.offset, len, "${a[4]}/backing.wav")? }
+            render(a[4])?
+            say("${measured(d, a[4], zero, from, to)?}${a[4]}/mix.wav starts at ${fixed(zero + d.home.offset, 3)}\n")
+        }
+        "song" => {
+            if n != 2 { return wrong_usage("song SONG") }
+            let d = opened(a[1])?
+            render(a[1])?
+            let all = spans(d.tune.pages[0])
+            if all.len() > 0 { say(measured(d, d.home.dir, -d.home.offset, all[0].at, all[all.len() - 1].end())?) }
+            say("${d.home.dir}/mix.wav\n")
+        }
+        "record" => {
+            if n != 2 { return wrong_usage("record SONG") }
+            say(make_record(a[1]) { _what => () }?)
+            say("${a[1]}/record/mix.wav\n")
+        }
+        "set" => {
+            if n < 3 { return wrong_usage("set SONG SETTING...") }
+            let _ = opened(a[1])?
+            set_up(a[1], a[2..n].to_vec())?
+            say("${std.sys.Fs.read_text("${a[1]}/mix.txt")?}rev ${rev_of(opened(a[1])?.home)}\n")
+        }
+        "measure" => {
+            if n < 4 { return wrong_usage("measure SONG SINGER.wav VERSE_START...") }
+            let d = opened(a[1])?
+            let verses: Vec<f64> = []
+            for k in 3..n { verses.push(decimal(a[k])?) }
+            let x = wav_read(std.sys.Fs.read(a[2])?)?
+            let text = guide_text(d, split_pairs(x, x.len()), verses)
+            if std.sys.Fs.exists("${a[1]}/guide.txt")? { keep_old(a[1])? }
+            std.sys.Fs.write_atomic("${a[1]}/guide.txt", text)?
+            say("wrote ${a[1]}/guide.txt with ${verses.len()} verses; run it again if you move notes in time\n")
+        }
+        "new" => {
+            if n != 2 && n != 3 { return wrong_usage("new SONG [BACKING.wav]") }
+            new_song(a[1], if n == 3 { a[2] } else { "" })?
+            say("made ${a[1]}, empty. Next: vavrik do ${a[1]} \"note 1 A2 0.4 la\"\n")
+        }
+        _ => return wrong_usage("guide | show | do | undo | hear | check | song | record | new | set | measure | band")
+    }
+    0
+}
+
+priv fn edit_by_text(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Unreadable, std.sys.IoError, std.Malformed } {
+    let dry = false
+    let text = ""
+    let want = ""
+    let k: u64 = 2
+    while k < a.len() {
+        if a[k] == "--dry" { dry = true } else if a[k] == "--if" && k + 1 < a.len() {
+            k += 1
+            want = a[k].clone()
+        } else if a[k] == "-" { text.push("${std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?}\n") } else if a[k].starts_with("@") {
+            text.push("${std.sys.Fs.read_text(a[k][1..a[k].len()].clone())?}\n")
+        } else if a[k].starts_with("--") { return wrong_usage("do SONG [--dry] [--if REV] EDIT... | @FILE | -") } else { text.push("${a[k]}\n") }
+        k += 1
+    }
+    if a.len() < 3 || text.trim().is_empty() { return wrong_usage("do SONG [--dry] [--if REV] EDIT... | @FILE | -") }
+    let before = opened(a[1])?
+    let rev = rev_of(before.home)
+    if want.len() > 0 && want != rev { fail typo("the song is at rev $rev now, not $want. Look again with `vavrik show`; nothing was saved") }
+    let d = before.clone()
+    obey_all(mut d, text.replace("\u{FEFF}", ""))?
+    let (_, was_bad) = problems(before)
+    let (risks, bad) = problems(d)
+    let changes = difference(before, d)
+    if !dry { save_song(mut d.home, d.tune)? }
+    say(changes)
+    if bad > was_bad { say("problems now:\n$risks") }
+    say(if dry { "dry run, nothing saved; still rev $rev\n" } else { "rev ${rev_of(d.home)}\n" })
+    0
+}
+
+/// Puts the newest backup back and uses it up.
+priv fn step_back(dir: str) needs { std.sys.Fs } fails { Unreadable, std.sys.IoError } {
+    let newest = ""
+    if std.sys.Fs.exists("$dir/history")? { for f in std.sys.Fs.list("$dir/history")? { if f.name > newest && !f.name.starts_with("undone") { newest = f.name.clone() } } }
+    if newest.is_empty() { fail typo("there is nothing to undo") }
+    let from = "$dir/history/$newest"
+    // What is being undone is kept too, under another name.
+    let to = "$dir/history/undone-$newest"
+    std.sys.Fs.make_dir_all(to)?
+    for f in std.sys.Fs.list(from)? {
+        if std.sys.Fs.exists("$dir/${f.name}")? { let _ = std.sys.Fs.copy_file("$dir/${f.name}", "$to/${f.name}")? }
+        let _ = std.sys.Fs.copy_file("$from/${f.name}", "$dir/${f.name}")?
+    }
+    std.sys.Fs.remove_tree(from)?
+}
+
+/// Makes an empty song in his current voice.
+priv fn new_song(dir: str, backing: str) needs { std.sys.Fs } fails { Unreadable, std.sys.IoError } {
+    if std.sys.Fs.exists("$dir/mix.txt")? { fail typo("$dir already holds a song") }
+    if backing.len() > 0 { let _ = wav_read(std.sys.Fs.read(backing)?)? }
+    std.sys.Fs.make_dir_all(dir)?
+    if backing.len() > 0 { let _ = std.sys.Fs.copy_file(backing, "$dir/backing.wav")? }
+    std.sys.Fs.write_atomic("$dir/lead.txt", "% Lengths are in seconds.\ntempo 60\n")?
+    std.sys.Fs.write_atomic("$dir/mix.txt", "${if backing.len() > 0 { "backing backing.wav 0\n" } else { "" }}track lead m 0 0\noffset 0\nthroat 14.8\nstudio 1\nlife 1\nflesh 1\nflow 1\n")?
+}

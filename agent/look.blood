@@ -1,0 +1,160 @@
+namespace vavrik
+
+// What an agent sees of a song: phrases, notes, changes and problems, in as few words as possible.
+
+/// A short name for exactly this state of the song's files.
+priv fn rev_of(home: Home) -> str { fingerprint(home.mix, home.disks) }
+
+@overflow(wrap)
+priv fn fingerprint(mix: str, disks: Vec<Disk>) -> str {
+    let h: u64 = 0xCBF29CE484222325
+    let texts: Vec<str> = [mix.clone()]
+    for d in disks {
+        texts.push(d.score.clone())
+        texts.push(d.curve_text.clone())
+    }
+    for t in texts {
+        for i in 0..t.len() { h = (h ^ t.byte(i).to_u64()) * 0x100000001B3 }
+        h = (h ^ 0xFF) * 0x100000001B3
+    }
+    let o = ""
+    for k in 0..8u64 {
+        let c = (h >> (k * 5).to_u32()) & 31
+        o.push("0123456789abcdefghjkmnpqrstvwxyz"[c..c + 1])
+    }
+    o
+}
+
+priv fn padded(s: str, wide: u64) -> str {
+    let o = s.clone()
+    for _ in std.num.min(s.len(), wide)..wide { o.push(" ") }
+    o
+}
+
+priv fn entry_line(p: Page, all: Vec<Span>, e: Entry, offset: f64) -> str {
+    let o = padded(fixed(e.at + offset, 3), 9)
+    match e.what {
+        .Note(n) => {
+            o.push("${padded(pitch_name(n.midi), 4)} ${padded(fixed(n.len, 3), 6)} ${n.label}  loud ${fixed(n.loud ?? 0.7, 2)} effort ${fixed(n.push ?? 0.0, 2)}")
+            if (n.croak ?? 0.0) > 0.0 { o.push(" croak ${fixed(n.croak ?? 0.0, 2)}") }
+            if (n.crack ?? 0.0) > 0.0 { o.push(" break") }
+            let i = all.find_index { (s: Span) -> bool => s.id == e.id } ?? 0
+            let wrong = wrong_with(p, all, i)
+            if wrong.len() > 0 { o.push("  !! $wrong") }
+        }
+        .Air { out, len, loud } => o.push("${if out { "sigh" } else { "breath" }} ${fixed(len, 2)} ${fixed(loud, 2)}")
+        .Mic { kind } => o.push(kind)
+        _ => return ""
+    }
+    o
+}
+
+/// Every note, breath and noise that starts between two moments.
+priv fn notes_text(d: Desk, from: f64, to: f64) -> str {
+    let o = ""
+    for p in d.tune.pages {
+        let all = spans(p)
+        let some = ""
+        for e in p.entries {
+            let t = e.at + d.home.offset
+            if t < from - 0.0005 || t >= to { continue }
+            let l = entry_line(p, all, e, d.home.offset)
+            if l.len() > 0 { some.push("$l\n") }
+        }
+        if some.len() > 0 { o.push("track ${p.name}\n$some") }
+    }
+    o
+}
+
+/// One line per phrase: when, how many notes, from which pitch to which, how loud and how hard, and the words.
+priv fn phrases_text(d: Desk) -> str {
+    let o = ""
+    o.push("high notes ${fixed(d.tune.round, 2)} (0 bright, 1 full)\n")
+    if d.tune.backed { o.push("backing ${fixed(d.tune.backing, 1)} dB\n") }
+    for p in d.tune.pages {
+        o.push("track ${p.name} ${fixed(p.gain, 1)} dB side ${fixed(p.pan, 2)}\n")
+        let all = spans(p)
+        let a: u64 = 0
+        while a < all.len() {
+            let b = a
+            while b + 1 < all.len() && all[b + 1].at - all[b].end() < 0.2 { b += 1 }
+            let lo = 200.0
+            let hi = 0.0
+            let loud = 0.0
+            let push = 0.0
+            let wrong: u64 = 0
+            let words = ""
+            for i in a..b + 1 {
+                lo = least(lo, all[i].midi)
+                hi = most(hi, all[i].midi)
+                if wrong_with(p, all, i).len() > 0 { wrong += 1 }
+                if p.entries[all[i].k].what is .Note(n) {
+                    loud += n.loud ?? 0.7
+                    push += n.push ?? 0.0
+                    words.push(" ${n.label}")
+                }
+            }
+            let n = (b - a + 1).to_f64()
+            o.push("${padded("${fixed(all[a].at + d.home.offset, 2)}-${fixed(all[b].end() + d.home.offset, 2)}", 15)}${b - a + 1} notes ${pitch_name(lo)}..${pitch_name(hi)} loud ${fixed(loud / n, 2)} effort ${fixed(push / n, 2)} |$words${if wrong > 0 { "  !! $wrong he cannot sing" } else { "" }}\n")
+            a = b + 1
+        }
+    }
+    o
+}
+
+/// What is different between two states: - gone, + new, and for a changed line both.
+priv fn difference(a: Desk, b: Desk) -> str {
+    let o = ""
+    if a.tune.round != b.tune.round { o.push("high notes ${fixed(a.tune.round, 2)} -> ${fixed(b.tune.round, 2)}\n") }
+    if a.tune.backing != b.tune.backing { o.push("backing ${fixed(a.tune.backing, 1)} -> ${fixed(b.tune.backing, 1)} dB\n") }
+    for i in 0..b.tune.pages.len() {
+        let p: view Page = a.tune.pages[i]
+        let q: view Page = b.tune.pages[i]
+        let some = ""
+        if p.gain != q.gain || p.pan != q.pan { some.push("${fixed(p.gain, 1)} dB side ${fixed(p.pan, 2)} -> ${fixed(q.gain, 1)} dB side ${fixed(q.pan, 2)}\n") }
+        let was = spans(p)
+        let now = spans(q)
+        let old: Map<u64, str> = Map.new()
+        for e in p.entries { old.insert(e.id, entry_line(p, was, e, a.home.offset)) }
+        let kept: Map<u64, bool> = Map.new()
+        for e in q.entries {
+            kept.insert(e.id, true)
+            let l = entry_line(q, now, e, b.home.offset)
+            let before = old.get_cloned(e.id) ?? ""
+            if l == before { continue }
+            if before.len() > 0 { some.push("- $before\n") }
+            some.push("+ $l\n")
+        }
+        for e in p.entries { if !(kept.get_cloned(e.id) ?? false) { some.push("- ${entry_line(p, was, e, a.home.offset)}\n") } }
+        if some.len() > 0 { o.push("track ${q.name}\n$some") }
+    }
+    if o.is_empty() { "nothing changed\n" } else { o }
+}
+
+/// Everything wrong or risky, found without singing. `bad` counts what he cannot sing at all.
+priv fn problems(d: Desk) -> (str, u64) {
+    let o = ""
+    let bad: u64 = 0
+    for p in d.tune.pages {
+        let all = spans(p)
+        for i in 0..all.len() {
+            let s = all[i]
+            let where_at = "${p.name} ${fixed(s.at + d.home.offset, 3)}"
+            let wrong = wrong_with(p, all, i)
+            if wrong.len() > 0 {
+                o.push("cannot   $where_at $wrong\n")
+                bad += 1
+            }
+            if s.midi > 57.0 { o.push("high     $where_at ${pitch_name(s.midi)}; A3 is the highest in his finished songs, and above C#4 he only whistles\n") }
+            if s.midi < 30.0 { o.push("low      $where_at ${pitch_name(s.midi)}; F#1 is the lowest in his finished songs\n") }
+            if s.len < 0.09 { o.push("short    $where_at ${fixed(s.len, 3)} s; words need 0.12 or more\n") }
+            if i > 0 && s.at - all[i - 1].end() > 0.004 && s.at - all[i - 1].end() < 0.06 { o.push("hole     $where_at a gap of ${fixed(s.at - all[i - 1].end(), 3)} s sounds like a stutter; close it or make it 0.2\n") }
+            if p.entries[s.k].what is .Note(n) { if (n.crack ?? 0.0) > 0.0 { o.push("rule     $where_at the voice breaks; only if you were asked for it\n") } }
+        }
+        for e in p.entries {
+            let noise = match e.what { .Air { .. } => true, .Mic { .. } => true, _ => false }
+            if noise { o.push("rule     ${p.name} ${entry_line(p, all, e, d.home.offset)}; no breaths or noises unless you were asked for them\n") }
+        }
+    }
+    (o, bad)
+}

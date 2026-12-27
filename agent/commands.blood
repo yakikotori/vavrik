@@ -1,0 +1,178 @@
+namespace vavrik
+
+// Edits written as lines of text.
+
+
+priv fn typo(why: str) -> Unreadable { Unreadable { why: why.clone() } }
+
+priv fn numbered(w: Vec<str>, k: u64, plain: Option<f64>) -> f64 fails { Unreadable } {
+    if k < w.len() { return decimal(w[k])? }
+    if plain is .Some(v) { return v }
+    fail typo("a number is missing")
+}
+
+/// Picks the notes a command is about.
+priv fn aim(mut d: Desk, which: str) fails { Unreadable } {
+    let ids: Vec<u64> = []
+    let from = 0.0
+    let to = 0.0
+    let span = false
+    if which != "all" {
+        let p = std.text.split(which, "-")
+        if p.len() > 2 { fail typo("`$which` is not a time or a stretch") }
+        from = decimal(p[0])? - d.home.offset
+        span = p.len() == 2
+        to = if span { decimal(p[1])? - d.home.offset } else { from }
+    }
+    for s in spans(d.tune.pages[d.active]) {
+        // A stretch takes the notes that begin in it.
+        let on = if which == "all" { true } else if span { s.at >= from - 0.0005 && s.at < to - 0.0005 } else { s.at <= from + 0.0005 && s.end() > from + 0.0005 }
+        if on { ids.push(s.id) }
+    }
+    if ids.is_empty() { fail typo("there is no note at $which") }
+    pick(mut d, ids)
+}
+
+/// Carries out one line.
+priv fn obey(mut d: Desk, line: str) fails { Unreadable } {
+    let w = words_of(line)
+    if w.is_empty() { return }
+    if w.len() < 2 { fail typo("`${w[0]}` needs more; `vavrik guide` lists them") }
+    d.bad = false
+    match w[0] {
+        "track" => {
+            let k = d.tune.pages.find_index { (p: Page) -> bool => p.name == w[1] }
+            let .Some(i) = k else { fail typo("there is no track `${w[1]}`") }
+            d.active = i
+            pick(mut d, [])
+        }
+        "note" => {
+            if w.len() < 5 { fail typo("note needs a time, a pitch, a length and a syllable") }
+            let .Some(midi) = note_number(w[2]) else { fail typo("`${w[2]}` is not a pitch like A3 or C#4") }
+            let at = decimal(w[1])? - d.home.offset
+            let len = decimal(w[3])?
+            if !add_note(mut d, at, .Some(midi.to_f64())) { fail typo(d.say) }
+            let s = span_of(d, d.picked[0])
+            let p = stretched(d.tune.pages[d.active], s.id, true, len - s.len, false)
+            change_page(mut d, p)
+            say_words(mut d, joined_words(w, 4, w.len()))?
+        }
+        "word" => {
+            aim(mut d, w[1])?
+            say_words(mut d, joined_words(w, 2, w.len()))?
+        }
+        "pitch" => {
+            aim(mut d, w[1])?
+            let p = transposed(d.tune.pages[d.active], d.picked, numbered(w, 2, .None)?)
+            change_page(mut d, p)
+        }
+        "move" => {
+            aim(mut d, w[1])?
+            let p = slid(d.tune.pages[d.active], d.picked, numbered(w, 2, .None)?)
+            change_page(mut d, p)
+        }
+        "mood" => {
+            aim(mut d, w[1])?
+            let want = if w.len() > 2 { std.text.lower(w[2]) } else { "" }
+            let found = false
+            for m in moods() {
+                if std.text.lower(m.name) != want { continue }
+                found = true
+                put_mood(mut d, m)
+            }
+            if !found { fail typo("there is no mood `$want`") }
+        }
+        "split" => {
+            aim(mut d, w[1])?
+            if d.picked.len() != 1 { fail typo("split one note at a time") }
+            let s = span_of(d, d.picked[0])
+            d.at = if w.len() > 2 { decimal(w[2])? - d.home.offset } else { s.at + s.len / 2.0 }
+            let id = new_id(mut d)
+            split_picked(mut d, id)
+        }
+        "delete" => {
+            aim(mut d, w[1])?
+            remove_picked(mut d)
+        }
+        "tune" => {
+            aim(mut d, w[1])?
+            let p = tuned(d.tune.pages[d.active], d.picked)
+            change_page(mut d, p)
+        }
+        "flatten" => {
+            aim(mut d, w[1])?
+            let p = flattened(d.tune.pages[d.active], d.picked)
+            change_page(mut d, p)
+        }
+        "highs" => {
+            let next = d.tune.clone()
+            next.round = decimal(w[1])?
+            if next.round < 0.0 || next.round > 1.0 { fail typo("highs goes from 0, bright, to 1, full") }
+            change(mut d, next)
+        }
+        "backing" => {
+            let next = d.tune.clone()
+            next.backing = decimal(w[1])?
+            change(mut d, next)
+        }
+        _ => {
+            if among("|start|end|", w[0]) {
+                aim(mut d, w[1])?
+                if d.picked.len() != 1 { fail typo("move the end of one note at a time") }
+                let p = stretched(d.tune.pages[d.active], d.picked[0], w[0] == "end", numbered(w, 2, .None)?, w.len() > 3 && w[3] == "join")
+                change_page(mut d, p)
+            } else if among("|loud|effort|croak|break|", w[0]) {
+                aim(mut d, w[1])?
+                let v = if w[0] == "break" { if w.len() > 2 && w[2] == "on" { 1.0 } else { 0.0 } } else { numbered(w, 2, .None)? }
+                let low = if w[0] == "effort" { -1.0 } else { 0.0 }
+                if v < low || v > 1.0 { fail typo("${w[0]} goes from ${low.to_i64()} to 1") }
+                let what = w[0].clone()
+                edit_picked(mut d) { mut n => if what == "loud" { n.loud = .Some(v) } else if what == "effort" { n.push = .Some(v) } else if what == "croak" { n.croak = if v > 0.0 { .Some(v) } else { .None } } else { n.crack = if v > 0.0 { .Some(v) } else { .None } } }
+            } else if among("|breath|sigh|bump|crackle|squeal|", w[0]) {
+                d.at = decimal(w[1])? - d.home.offset
+                add_mark(mut d, if w[0] == "breath" { 1 } else if w[0] == "sigh" { 2 } else if w[0] == "bump" { 3 } else if w[0] == "crackle" { 4 } else { 5 })
+                if w.len() > 2 && among("|breath|sigh|", w[0]) {
+                    let p = here(d)
+                    for i in 0..p.entries.len() { if p.entries[i].id == d.marker { if p.entries[i].what is .Air { out, len: _, loud } { p.entries[i].what = .Air { out, len: decimal(w[2])?, loud: numbered(w, 3, .Some(loud))? } } } }
+                    change_page(mut d, p)
+                }
+            } else if w[0] == "unmark" {
+                let at = decimal(w[1])? - d.home.offset
+                let found: u64 = 0
+                for e in d.tune.pages[d.active].entries { if (match e.what { .Air { .. } => true, .Mic { .. } => true, _ => false }) && (e.at - at).abs() < 0.03 { found = e.id } }
+                if found == 0 { fail typo("there is no breath or noise at ${w[1]}") }
+                pick(mut d, [])
+                d.marker = found
+                remove_picked(mut d)
+            } else if among("|gain|side|", w[0]) {
+                let k = d.tune.pages.find_index { (p: Page) -> bool => p.name == w[1] }
+                let .Some(i) = k else { fail typo("there is no track `${w[1]}`") }
+                let next = d.tune.clone()
+                let v = numbered(w, 2, .None)?
+                if w[0] == "gain" { next.pages[i].gain = v } else { next.pages[i].pan = clamp(v, -1.0, 1.0) }
+                change(mut d, next)
+            } else { fail typo("there is no command `${w[0]}`; `vavrik guide` lists them") }
+        }
+    }
+    if d.bad { fail typo(d.say) }
+}
+
+priv fn say_words(mut d: Desk, words: str) fails { Unreadable } {
+    d.words = words.clone()
+    if set_words(mut d) { return }
+    let at = ""
+    for s in chosen(d) { at.push(" ${fixed(s.at + d.home.offset, 3)}") }
+    fail typo("${bare(d.fix)} (at$at)")
+}
+
+/// Without its full stop, to go inside a longer sentence.
+priv fn bare(s: str) -> str { if s.ends_with(".") { s[0..s.len() - 1].clone() } else { s.clone() } }
+
+/// Carries out every line, or none: the first mistake stops it before anything is saved.
+priv fn obey_all(mut d: Desk, text: str) fails { Unreadable } {
+    let nth: u64 = 0
+    for l in text.lines() {
+        nth += 1
+        obey(mut d, l) catch { Unreadable { why } => fail Unreadable { why: "line $nth, `${l.trim()}`: ${bare(why)}. Nothing was saved." } }
+    }
+}
