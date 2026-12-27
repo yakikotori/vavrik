@@ -93,6 +93,17 @@ swell   0.3-0.7     the next word rung backwards, rising       into a chorus aft
 phone   1           a telephone: no lows, no highs             an intro, a break, one answering line       a whole song, or the biggest moment
 far     0.5-1       moves him away: dimmer, softer, more hall  background lines, a cry from far off        words that matter
 
+WHERE HE STANDS
+side    -0.6..0.6   left (-1) to right (1), 0 is the middle    an aside, two lines that answer each other   his main line for long: words belong in the middle
+sway    0.3-0.7     walks from side to side, equally loud       a dreamy break, a held note, an ending      fast words; more than a few bars
+Only he moves, the room around him stays. After `all`: sway_beats 8 (there and back), beat_at (when he sets off to the right).
+Other tracks of a song have their place in mix.txt: track NAME VOICE LEFT-RIGHT dB. Doubles (`wide`) stand left and right by themselves.
+
+ECHOES, MORE CLOSELY
+echo_beats 0.125-4  time between echoes: 0.5 busy, 0.75 rolling, 1 calm, 2 vast. echo_fade 0-0.85: what is left each time; 0.3 is one
+or two answers, 0.5 usual, 0.75 a long trail. Both go after `all`, `verse N` or `part`; an echo keeps those of the word that made it.
+Example, one word that rings on for bars: part 88.2-88.9 throw 0.6 echo_beats 1 echo_fade 0.8
+
 MADE INTO A MACHINE, ON PURPOSE. Only where the song asks for it, mostly with `part`; his normal voice never needs these.
 tuned   1           pitch nailed to the written notes, no slides  modern pop, a cold line                     a tender line; wrong notes stand out
 machine 0.5-0.9     an exact tone an octave below shows through   the last lines before a drop, a threat      a whole song: it tires
@@ -105,7 +116,7 @@ SONG/cuts.txt pastes slices of his finished voice elsewhere, as cut-up endings d
 Between slices of one run he is silent.
 
 Doubles sung by himself are `wide`, not an effect: 0.4 in choruses, 0.12 where a verse should grow.
-After `all`: wet 1 (0..3, everything that rings, at once), plate_seconds, hall_seconds, echo_beats.
+After `all`: wet 1 (0..3, everything that rings, at once), plate_seconds, hall_seconds.
 
 HOW TO DECIDE
   Pace first: over 5 syllables a second a room and throws, 3 to 5 a plate, under 3 hall and echo.

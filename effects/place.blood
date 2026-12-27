@@ -1,0 +1,76 @@
+namespace vavrik
+
+// Where he stands: left, right, or on the move.
+
+/// The farthest he goes to one side. All the way over, one ear would hear nothing, and that is unpleasant in headphones.
+priv const FARTHEST: f64 = 0.85
+
+/// Where he is at each moment, -1 left to 1 right, or nothing if he stays in the middle.
+priv fn standing(v: Vec<Verse>, w: Wishes, n: u64) -> Vec<f32> {
+    let side = riding(v, w, "side", n)
+    let sway = riding(v, w, "sway", n)
+    let moves = false
+    for i in 0..n { if side[i] != 0.0f32 || sway[i] != 0.0f32 {
+        moves = true
+        break
+    } }
+    if !moves { return [] }
+    let turn = most(w.song("sway_beats", 8.0), 0.5) * 60.0 / w.bpm
+    let first = w.song("beat_at", 0.0)
+    let o = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let swing = if sway[i] == 0.0f32 { 0.0 } else { sway[i].to_f64() * (2.0 * PI * (i.to_f64() / RATE - first) / turn).sin() }
+        o.push(clamp(side[i].to_f64() + swing, -1.0, 1.0).to_f32())
+    }
+    averaged(o, samples_in(0.04))
+}
+
+/// Puts him there, equally loud everywhere. What rings around him stays where it was, so he moves within a room that does not.
+priv fn stood(y: Stereo, at: Vec<f32>) -> Stereo {
+    if at.is_empty() { return y.clone() }
+    let o = Stereo { l: Vec.with_capacity(y.len()), r: Vec.with_capacity(y.len()) }
+    for i in 0..y.len() {
+        let a = (1.0 + FARTHEST * at[i].to_f64()) * PI / 4.0
+        // His far side does not vanish with a wide voice: what it had crosses over in part.
+        let over = 0.5 * at[i].to_f64().abs()
+        let mid = (y.l[i].to_f64() + y.r[i].to_f64()) / 2.0
+        o.l.push((lerp(y.l[i].to_f64(), mid, over) * a.cos() * 1.41421356).to_f32())
+        o.r.push((lerp(y.r[i].to_f64(), mid, over) * a.sin() * 1.41421356).to_f32())
+    }
+    o
+}
+
+/// What is asked for at one moment: the last part that says so, then the verse, then the song.
+priv fn asked_at(v: Vec<Verse>, w: Wishes, name: str, t: f64, plain: f64) -> f64 {
+    let o = w.song(name, plain)
+    for s in v { if t >= s.a - 0.3 && t < s.z + 0.5 { o = w.verse(s.n, name, o) } }
+    for p in w.parts { if t >= p.a && t < p.z { if p.wish.get_cloned(name) is .Some(x) { o = x } } }
+    o
+}
+
+/// The echoes. Verses and parts may each have their own time and length; an echo keeps those of the word that made it.
+priv fn echoes(send: Stereo, v: Vec<Verse>, w: Wishes) -> Stereo {
+    let n = send.len()
+    let beat = 60.0 / w.bpm
+    let step: u64 = 480
+    let which: Vec<u64> = []
+    let kinds: Vec<(f64, f64)> = []
+    for k in 0..n / step + 1 {
+        let t = (k * step).to_f64() / RATE
+        let beats = asked_at(v, w, "echo_beats", t, 1.0)
+        let fade = asked_at(v, w, "echo_fade", t, 0.5)
+        let i = kinds.find_index { (q: (f64, f64)) -> bool => q.0 == beats && q.1 == fade } ?? kinds.len()
+        if i == kinds.len() { kinds.push((beats, fade)) }
+        which.push(i)
+    }
+    if kinds.len() == 1 { return answered(send, beat * kinds[0].0, kinds[0].1) }
+    let o = Stereo { l: Vec.filled(n, 0.0f32), r: Vec.filled(n, 0.0f32) }
+    for j in 0..kinds.len() {
+        let on = Vec.with_capacity<f32>(n)
+        for i in 0..n { on.push(if which[i / step] == j { 1.0f32 } else { 0.0f32 }) }
+        let one = times_line(send, averaged(on, samples_in(0.02)))
+        if !any(one.l) { continue }
+        add_scaled(mut o, answered(one, beat * kinds[j].0, kinds[j].1), 1.0, 1.0) { _i => 1.0 }
+    }
+    o
+}

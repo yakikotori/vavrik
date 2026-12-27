@@ -24,10 +24,10 @@ pub struct Stems { lead: Vec<Pair>, left: Vec<Pair>, right: Vec<Pair>, third: Ve
 pub struct Record { voice: Stereo, music: Stereo, mix: Stereo, notes: str }
 
 /// What is set for the whole song, after `all`, and what for its verses, after `each` or `verse N`.
-priv const SONG_WISHES: str = "|match|warm|hp|air|gain|high|duck|trim|echo_beats|plate_seconds|hall_seconds|wet|chop_beats|beat_at|"
-priv const VERSE_WISHES: str = "|over|body|wide|third|low|room|plate|hall|echo|throw|slap|swell|spread|phone|far|tuned|machine|robot|chop|behind|"
+priv const SONG_WISHES: str = "|match|warm|hp|air|gain|high|duck|trim|echo_beats|echo_fade|sway_beats|plate_seconds|hall_seconds|wet|chop_beats|beat_at|"
+priv const VERSE_WISHES: str = "|over|body|wide|third|low|room|plate|hall|echo|throw|slap|swell|spread|phone|far|tuned|machine|robot|chop|behind|side|sway|echo_beats|echo_fade|"
 /// What may also be set between any two moments, after `part A-B`.
-priv const PART_WISHES: str = "|wide|third|low|room|plate|hall|echo|throw|slap|swell|spread|phone|far|tuned|machine|robot|chop|behind|"
+priv const PART_WISHES: str = "|wide|third|low|room|plate|hall|echo|throw|slap|swell|spread|phone|far|tuned|machine|robot|chop|behind|side|sway|echo_beats|echo_fade|"
 
 priv fn parse_guide(text: str) -> Guide fails { Unreadable } {
     let g = Guide { start: 0.0, tone: [], all: [] }
@@ -57,11 +57,18 @@ priv fn parse_wishes(text: str) -> Wishes fails { Unreadable } {
         for k in 0..(w.len() - from) / 2 {
             let name = w[from + 2 * k].clone()
             let (here, there, other) = if w[0] == "all" { (SONG_WISHES, VERSE_WISHES, "each` or `verse N") } else { (if w[0] == "part" { PART_WISHES } else { VERSE_WISHES }, SONG_WISHES, "all") }
-            if among(there, name) { fail Unreadable { why: "record.txt: `$name` belongs after `$other`, not after `${w[0]}`" } }
+            if !among(here, name) && among(there, name) { fail Unreadable { why: "record.txt: `$name` belongs after `$other`, not after `${w[0]}`" } }
             if !among(here, name) { fail Unreadable { why: "record.txt: there is no `$name`" } }
             let v = decimal(w[from + 2 * k + 1])?
-            if among(PART_WISHES, name) && (v < 0.0 || v > 1.0) { fail Unreadable { why: "record.txt: `$name` goes from 0 to 1, not $v" } }
-            if name == "wet" && (v < 0.0 || v > 3.0) { fail Unreadable { why: "record.txt: `wet` goes from 0 to 3, not $v" } }
+            let (least_of, most_of) = match name {
+                "side" => (-1.0f64, 1.0f64)
+                "echo_beats" => (0.125f64, 4.0f64)
+                "echo_fade" => (0.0f64, 0.85f64)
+                "sway_beats" => (0.5f64, 64.0f64)
+                "wet" => (0.0f64, 3.0f64)
+                _ => if among(PART_WISHES, name) { (0.0f64, 1.0f64) } else { (-1000.0f64, 1000.0f64) }
+            }
+            if v < least_of || v > most_of { fail Unreadable { why: "record.txt: `$name` goes from $least_of to $most_of, not $v" } }
             m.insert(name, v)
         }
         if w[0] == "part" {
@@ -230,7 +237,8 @@ priv fn riding(v: Vec<Verse>, w: Wishes, name: str, n: u64) -> Vec<f32> {
         if k == 0.0 { continue }
         for i in (most(s.a - 0.3, 0.0) * RATE).to_u64()..std.num.min(((s.z + 0.5) * RATE).to_u64(), n) {
             let t = i.to_f64() / RATE
-            o[i] = most(o[i].to_f64(), k * clamp(least((t - s.a + 0.15) / 0.12, (s.z + 0.25 - t) / 0.12) + 0.5, 0.0, 1.0)).to_f32()
+            let x = k * clamp(least((t - s.a + 0.15) / 0.12, (s.z + 0.25 - t) / 0.12) + 0.5, 0.0, 1.0)
+            if x.abs() > o[i].to_f64().abs() { o[i] = x.to_f32() }
         }
     }
     // A part has the last word on its stretch.
@@ -342,7 +350,7 @@ priv fn produce(stems: Stems, back: Vec<Pair>, curve: Vec<Point>, g: Guide, w: W
     // What rings around him moves with him, but his words alone set the level.
     wet = shifted(shifted(thinned(wet, line), stepped_line(v, up)), stepped_line(v, again))
     let gain = w.song("gain", 0.8)
-    let voice = both_ways(y, wet) { _i, a, c => a + c }
+    let voice = both_ways(stood(y, standing(v, w, n)), wet) { _i, a, c => a + c }
     let sum = squeezed(both_ways(music, voice) { _i, a, c => gain * (a + c) }, 1.6, 2.0, 0.03, 0.2)
     let (mix, held) = under_ceiling(filtered(sum, .Low, 4, 19000.0, 0.0))
     let notes = "peaks held ${fixed(-held, 1)} dB\n"

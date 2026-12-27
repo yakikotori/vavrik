@@ -45,7 +45,7 @@ priv fn around(y: Stereo, lead: Stereo, v: Vec<Verse>, w: Wishes, g: Guide) -> S
         if name == "hall" {
             if any(hall) { rung(times_line(clean, hall), large_hall(w.song("hall_seconds", 2.6))) } else { nothing() }
         } else if name == "echo" {
-            if any(echo) || any(throws) { answered(times_line(one, changed_by(echo, throws) { a, b => most(a, b) }), beat * w.song("echo_beats", 1.0)) } else { nothing() }
+            if any(echo) || any(throws) { echoes(times_line(one, changed_by(echo, throws) { a, b => most(a, b) }), v, w) } else { nothing() }
         } else if !any(ride) { nothing() } else if name == "room" { rung(times_line(clean, ride), small_room()) } else if name == "plate" {
             rung(times_line(clean, ride), metal_plate(w.song("plate_seconds", 1.4)))
         } else if name == "slap" { slapped(times_line(one, ride)) } else if name == "swell" { swelling(one, g, ride) } else { spread_out(times_line(filtered(lead, .High, 2, 300.0, 0.0), ride)) }
@@ -93,13 +93,17 @@ priv fn thrown(g: Guide, amount: Vec<f32>, beat: f64) -> Vec<f32> {
     o
 }
 
-/// Echoes in time with the song, from side to side. Each one is darker, softer at the edges and quieter than the one before.
-priv fn answered(y: Stereo, seconds: f64) -> Stereo {
-    let d = samples_in(clamp(seconds, 0.08, 1.6))
+/// Echoes in time with the song, from side to side. Each one is darker, softer at the edges and quieter than the one before:
+/// `fade` is how much of it is left each time.
+priv fn answered(y: Stereo, seconds: f64, fade: f64) -> Stereo {
+    let d = samples_in(clamp(seconds, 0.08, 3.0))
     let o = Stereo { l: Vec.filled(y.len(), 0.0f32), r: Vec.filled(y.len(), 0.0f32) }
     let x = middle(filtered(y, .High, 2, 380.0, 0.0))
     let g = 1.0
-    for k in 1..7u64 {
+    // They go on until 36 dB down.
+    let last: u64 = if fade <= 0.5 { 6 } else { std.num.min((-4.16 / fade.ln()).ceil().to_u64(), 20) }
+    for k in 1..last + 1 {
+        if k * d >= y.len() { break }
         x = filter_one(filter_one(x, butter(.Low, 1, 5200.0, 0.0)), butter(.High, 1, 240.0, 0.0))
         let soft = widen(x)
         smeared(mut soft, 211 + 32 * k, 0.45)
@@ -110,7 +114,7 @@ priv fn answered(y: Stereo, seconds: f64) -> Stereo {
             o.l[i] = (o.l[i].to_f64() + v * near).to_f32()
             o.r[i] = (o.r[i].to_f64() + v * (1.38 - near)).to_f32()
         }
-        g *= 0.5
+        g *= fade
     }
     o
 }

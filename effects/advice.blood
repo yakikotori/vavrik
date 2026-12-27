@@ -112,7 +112,7 @@ priv fn with_effects(text: str, a: Advice) -> str {
         let line = joined_words(w, 0, from)
         let k = from
         while k + 1 < w.len() {
-            if !among(EFFECTS, w[k]) && !among("|plate_seconds|hall_seconds|echo_beats|", w[k]) { line.push(" ${w[k]} ${w[k + 1]}") }
+            if !among(EFFECTS, w[k]) && !(w[0] == "all" && among("|plate_seconds|hall_seconds|echo_beats|", w[k])) { line.push(" ${w[k]} ${w[k + 1]}") }
             k += 2
         }
         if w[0] == "all" {
@@ -155,7 +155,7 @@ priv fn choose_effects(dir: str, singer: str, write: bool) -> str needs { std.sy
     let heard = ""
     if singer.len() > 0 {
         let (found, often, _, mid, side) = listened(guide, singer)?
-        heard = if found.is_empty() && often.is_empty() { "\nNothing special was done to the original singer's voice.\n" } else { "\nOn the original singer's voice, with what does the same to him. None of it is written; listen first (`vavrik moments`):\n${spotted_text(found)}$often" }
+        heard = if found.is_empty() && often.is_empty() { "\nNothing special was done to the original singer's voice.\n" } else { "\nOn the original singer's voice, with what does the same to him. None of it is written; listen first (`vavrik moments`):\n${spotted_text(found, guide)}$often" }
         let words = lines_in(guide)
         let rings = stretches(words, lines_of(words), wears_of(worn_on(words, lines_of(words), mid, side)).wet)
         if rings.len() > 0 { heard.push("  Something rings on after these lines, or another voice answers (`echo`, `throw`, `hall`):\n$rings") }
