@@ -313,3 +313,23 @@ test "he sings through a gap too short to breathe in" {
     assert !stops_early("C#2 0.2 K AE N T\nR 0.03\nD#2 0.3 AW T\n")?
     assert stops_early("C#2 0.2 K AE N T\nR 0.2\nD#2 0.3 AW T\n")?
 }
+
+/// The sounds of these notes as he lays them out in one breath.
+priv fn laid(notes: str) -> Vec<Seg> fails { Unreadable } {
+    let m = parse_mix("track lead m 0 0\nthroat 14.8\nstudio 1\nlife 1\nflesh 1\nflow 1\n")?
+    let song = parse_score("tempo 60\n$notes")?
+    let voice = voice_of(m.tracks[0], m)?
+    let acts = perform(mut song, voice)
+    layout(song.notes, 0, song.notes.len(), voice, acts)
+}
+
+test "English words end clearly, and girl keeps its l" {
+    let tell = laid("C3 0.4 T EH L\n")?
+    let girl = laid("C3 0.4 G ER L\n")?
+    let inside = laid("C3 0.4 T EH L\nC3 0.4 B IY\n")?
+    let ten = laid("C3 0.4 T EH N\n")?
+    assert tell[2].t1 - tell[2].t0 > 1.8 * (girl[2].t1 - girl[2].t0)
+    assert tell[2].p.gap > 0.79 && girl[2].p.gap < 0.41
+    assert inside[2].t1 - inside[2].t0 < 0.6 * (tell[2].t1 - tell[2].t0)
+    assert ten[2].p.gap < 0.01
+}
