@@ -47,7 +47,7 @@ pub fn Glottis.new(seed: u64) -> Glottis {
 }
 
 /// Returns the excitation and how open the cords are, 0..1.
-pub fn Glottis.run(mut g: Glottis, f0: f64, rd: f64, croak: f64, jitter: f64) -> (f64, f64) {
+pub fn Glottis.run(mut g: Glottis, f0: f64, rd: f64, croak: f64, jitter: f64, machine: f64) -> (f64, f64) {
     g.phase += f0 / SR / g.stretch
     if g.phase >= 1.0 {
         g.phase -= 1.0
@@ -57,7 +57,7 @@ pub fn Glottis.run(mut g: Glottis, f0: f64, rd: f64, croak: f64, jitter: f64) ->
         // Croak is period doubling: every other pulse arrives late and weak,
         // which adds a note exactly one octave down.
         g.stretch = 1.0 + jitter * g.rng.next() + croak * 0.08 * side
-        g.amp = 1.0 + 3.0 * jitter * g.rng.next() - (if g.odd { 0.75 * croak } else { 0.0 })
+        g.amp = 1.0 + 3.0 * jitter * g.rng.next() - (if g.odd { 0.75 * croak + 0.7 * machine } else { 0.0 })
     }
     let p = g.phase
     let open = if p < g.pulse.te { (PI * p / g.pulse.te).sin() } else { 0.0 }

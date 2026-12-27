@@ -1,0 +1,183 @@
+namespace vavrik
+
+priv fn clicked(n: u64) -> Stereo {
+    let x = Stereo { l: Vec.filled(n, 0.0f32), r: Vec.filled(n, 0.0f32) }
+    x.l[0] = 1.0f32
+    x.r[0] = 1.0f32
+    x
+}
+
+/// A buzz of 200 Hz with overtones between two moments, in seconds.
+priv fn buzzed(n: u64, a: f64, z: f64) -> Stereo {
+    let x = Stereo { l: [], r: [] }
+    for i in 0..n {
+        let t = i.to_f64() / RATE
+        let v = 0.0
+        if t >= a && t < z { for k in 1..20u64 { v += (2.0 * PI * 200.0 * k.to_f64() * t).sin() / k.to_f64() * 0.1 } }
+        x.l.push(v.to_f32())
+        x.r.push(v.to_f32())
+    }
+    x
+}
+
+priv fn guide_for(all: Vec<Syllable>) -> Guide { Guide { start: 0.0, tone: [], all: all.clone() } }
+
+test "a space rings as long as it says, as loud as it should, and differs left from right" {
+    for (s, long) in [(metal_plate(1.0), 1.0f64), (large_hall(2.0), 2.0f64)] {
+        let y = rung(clicked(144000), s)
+        let sum = 0.0
+        let across = 0.0
+        for i in 0..y.len() {
+            sum += y.l[i].to_f64() * y.l[i].to_f64()
+            across += y.l[i].to_f64() * y.r[i].to_f64()
+        }
+        assert sum > 0.7 && sum < 1.4 && across.abs() < 0.25 * sum
+        // 60 dB in its time means 30 in half of it.
+        let fall = level_of(y.l, 0.2, 0.3) - level_of(y.l, 0.2 + 0.5 * long, 0.3 + 0.5 * long)
+        assert fall > 25.0 && fall < 40.0
+    }
+}
+
+test "nothing comes back before the wait is over, and silence stays silent" {
+    let y = rung(clicked(48000), metal_plate(1.0))
+    for i in 0..samples_in(0.02) { assert y.l[i] == 0.0f32 && y.r[i] == 0.0f32 }
+    let none = rung(Stereo { l: Vec.filled(9000, 0.0f32), r: Vec.filled(9000, 0.0f32) }, small_room())
+    for v in none.l { assert v == 0.0f32 }
+}
+
+test "echoes come on the beat, each quieter" {
+    let x = buzzed(120000, 0.0, 0.1)
+    let y = middle(answered(x, 0.5))
+    assert level_of(y, 0.2, 0.45) < -90.0
+    let one = level_of(y, 0.5, 0.62)
+    let two = level_of(y, 1.0, 1.12)
+    let three = level_of(y, 1.5, 1.62)
+    assert one > -50.0 && one - two > 4.0 && one - two < 12.0 && two - three > 4.0
+}
+
+test "only a syllable before a pause is thrown into the echo" {
+    let g = guide_for([Syllable { a: 0.2, b: 0.5, verse: 1, loud: 0.0 }, Syllable { a: 0.5, b: 0.9, verse: 1, loud: 0.0 }, Syllable { a: 2.0, b: 2.3, verse: 1, loud: 0.0 }])
+    let t = thrown(g, Vec.filled(144000, 0.5f32), 0.5)
+    assert t[(0.35 * RATE).to_u64()] == 0.0f32 && t[(0.7 * RATE).to_u64()] > 0.45f32 && t[(1.5 * RATE).to_u64()] == 0.0f32
+}
+
+test "a swell rises into the word and is gone when it starts" {
+    let x = buzzed(144000, 1.5, 2.0)
+    let g = guide_for([Syllable { a: 1.5, b: 2.0, verse: 1, loud: 0.0 }])
+    let y = middle(swelling(x, g, Vec.filled(144000, 1.0f32)))
+    assert level_of(y, 1.3, 1.45) > level_of(y, 0.7, 0.9) + 6.0
+    assert level_of(y, 1.5, 2.5) < -90.0
+}
+
+test "a telephone takes away lows and highs, only where asked" {
+    let x = buzzed(96000, 0.0, 2.0)
+    let on: Vec<f32> = []
+    for i in 0..96000u64 { on.push(if i < 48000 { 0.0f32 } else { 1.0f32 }) }
+    let y = worn(x, on, Vec.filled(96000, 0.0f32))
+    for i in 1000..40000u64 { assert y.l[i] == x.l[i] }
+    let low = heard_in(y, 150.0, 260.0)
+    let mid = heard_in(y, 700.0, 2500.0)
+    assert level_of(low, 0.3, 0.9) - level_of(mid, 0.3, 0.9) > level_of(low, 1.3, 1.9) - level_of(mid, 1.3, 1.9) + 12.0
+}
+
+test "a part has the last word, and nonsense is refused" {
+    let w = parse_wishes("bpm 120\neach plate 0.2\npart 1-2 plate 0 phone 1\n")?
+    let v: Vec<Verse> = [Verse { n: 1, a: 0.0, z: 4.0 }]
+    let p = riding(v, w, "plate", 192000)
+    assert p[24000] > 0.19f32 && p[72000] < 0.01f32 && p[120000] > 0.19f32
+    assert w.wants("phone") && !w.wants("hall")
+    for bad in ["part 2-1 phone 1", "part 1 phone 1", "each plate 8", "part 1-2 over 3", "each wet 2", "all wet -1"] {
+        let refused = false
+        let _ = parse_wishes(bad) catch { _ => {
+            refused = true
+            parse_wishes("bpm 120")?
+        } }
+        assert refused
+    }
+}
+
+test "advice: crowded words get a room, slow ones the hall, and the rest of record.txt stays" {
+    let all: Vec<Syllable> = []
+    for k in 0..60u64 { all.push(Syllable { a: 1.0 + 0.15 * k.to_f64(), b: 1.14 + 0.15 * k.to_f64(), verse: 1, loud: -20.0 }) }
+    for k in 0..12u64 { all.push(Syllable { a: 12.0 + 0.8 * k.to_f64(), b: 12.5 + 0.8 * k.to_f64(), verse: 2, loud: -20.0 }) }
+    let g = guide_for(all)
+    let text = "% mine\nbpm 120\nall warm -2\neach over 7 plate 0.9\nverse 2 over 8 hall 0.9 wide 0.4\npart 3-4 phone 1\n"
+    let scenes = scenes_of(g, buzzed(1200000, 0.0, 25.0))
+    let next = with_effects(text, advised(g, parse_wishes(text)?, scenes))
+    let w = parse_wishes(next)?
+    assert w.verse(1, "room", 0.0) > w.verse(1, "hall", 0.0) && w.verse(1, "echo", 0.0) == 0.0
+    assert w.verse(2, "hall", 0.0) > 0.03 && w.verse(2, "hall", 0.0) < 0.5 && w.verse(2, "echo", 0.0) > 0.0
+    assert w.verse(2, "over", 0.0) == 8.0 && w.verse(2, "wide", 0.0) == 0.4 && w.verse(1, "over", 0.0) == 7.0
+    assert next.contains("% mine") && next.contains("part 3-4 phone 1") && next.contains("all warm -2")
+    // Asked again, it says the same.
+    assert with_effects(next, advised(g, w, scenes)) == next
+}
+
+test "slices are pasted where asked, with silence between them, and bad ones are refused" {
+    let x = buzzed(240000, 0.5, 4.5)
+    let y = in_pieces(x, parse_cuts("% two bites\n3.0 1.0 0.2\n3.5 1.2 0.2 0.5\n")?)
+    for i in 0..143000u64 { assert y.l[i] == x.l[i] }
+    assert level_of(middle(y), 3.02, 3.18) > -40.0 && level_of(middle(y), 3.25, 3.45) < -90.0
+    let less = level_of(middle(y), 3.02, 3.18) - level_of(middle(y), 3.52, 3.68)
+    assert less > 5.0 && less < 7.0
+    assert y.l[200000] == x.l[200000]
+    for bad in ["1 2", "1 2 0.001", "3 1 0.2\n2 1 0.2", "1 2 0.2 5"] {
+        let refused = false
+        let _ = parse_cuts(bad) catch { _ => {
+            refused = true
+            parse_cuts("")?
+        } }
+        assert refused
+    }
+}
+
+test "chop lets him through in even bites, only where asked" {
+    let x = buzzed(192000, 0.0, 4.0)
+    let on: Vec<f32> = []
+    for i in 0..192000u64 { on.push(if i < 96000 { 0.0f32 } else { 1.0f32 }) }
+    let y = chopped(x, on, 0.2, 0.0)
+    for i in 0..96000u64 { assert y.l[i] == x.l[i] }
+    assert level_of(middle(y), 2.41, 2.51) > level_of(middle(y), 2.54, 2.59) + 60.0
+}
+
+test "the robot sings the written note, whatever he sang" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let x = buzzed(96000, 0.0, 2.0)
+        let y = robotic(x, Vec.filled(96000, 64.0f32), Vec.filled(96000, 1.0f32))
+        // He buzzes at 200 Hz; note 64 is 329.6 Hz.
+        assert level_of(heard_in(y, 315.0, 345.0), 0.5, 1.5) > level_of(heard_in(y, 190.0, 210.0), 0.5, 1.5) + 15.0
+        let same = robotic(x, Vec.filled(96000, 64.0f32), Vec.filled(96000, 0.0f32))
+        for i in 0..96000u64 { assert (same.l[i] - x.l[i]).abs() < 0.00001f32 }
+    }
+}
+
+test "a machine's cords add an octave below, and without it nothing changes" {
+    let plain = Glottis.new(7)
+    let zero = Glottis.new(7)
+    let low = Glottis.new(7)
+    let odd = 0.0
+    let even = 0.0
+    let each: u64 = (SR / 200.0).to_u64()
+    for i in 0..each * 40 {
+        let (a, _) = plain.run(200.0, 1.0, 0.0, 0.0, 0.0)
+        let (b, _) = zero.run(200.0, 1.0, 0.0, 0.0, 0.0)
+        let (c, _) = low.run(200.0, 1.0, 0.0, 0.0, 1.0)
+        assert a == b
+        if i / each % 2 == 0 { even += c * c } else { odd += c * c }
+    }
+    assert most(odd, even) > 4.0 * least(odd, even)
+}
+
+test "a machine, a telephone and a wide stretch are spotted, plain singing is not" {
+    let calm = Glimpse { level: -20.0, wide: -20.0, low: 0.0, high: -20.0, sub: -35.0, still: 0.2, bites: 0 }
+    let all: Vec<Glimpse> = Vec.filled(80, calm)
+    assert spotted(all).is_empty()
+    for i in 10..20u64 { all[i] = Glimpse { wide: -3.0, ..calm } }
+    for i in 30..36u64 { all[i] = Glimpse { low: -18.0, high: -34.0, ..calm } }
+    for i in 50..58u64 { all[i] = Glimpse { sub: -12.0, ..calm } }
+    for i in 65..73u64 { all[i] = Glimpse { bites: 4, ..calm } }
+    let f = spotted(all)
+    assert f.len() == 4
+    assert f[0].trick == Trick.Wide && f[1].trick == Trick.Thin && f[2].trick == Trick.Machine && f[3].trick == Trick.Chopped
+    assert (f[2].a - 12.6).abs() < 0.3 && (f[2].z - 14.6).abs() < 0.4
+}

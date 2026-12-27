@@ -10,19 +10,24 @@ pub struct Syllable { a: f64, b: f64, verse: u64, loud: f64 }
 pub struct Guide { start: f64, tone: Vec<f64>, all: Vec<Syllable> }
 
 /// The mixing wishes: for the whole song, for each verse, and for single verses.
-pub struct Wishes { bpm: f64, all: Map<str, f64>, each: Map<str, f64>, verses: Map<u64, Map<str, f64>> }
+pub struct Wishes { bpm: f64, all: Map<str, f64>, each: Map<str, f64>, verses: Map<u64, Map<str, f64>>, parts: Vec<Moment> }
+
+/// Wishes for one stretch of the song, in seconds.
+pub struct Moment { a: f64, z: f64, wish: Map<str, f64> }
 
 @derive(Copy)
 pub struct Verse { n: u64, a: f64, z: f64 }
 
 /// What he sang for the record. Only the lead is a must.
-pub struct Stems { lead: Vec<Pair>, left: Vec<Pair>, right: Vec<Pair>, third: Vec<Pair>, low: Vec<Pair>, extra: Vec<Pair> }
+pub struct Stems { lead: Vec<Pair>, left: Vec<Pair>, right: Vec<Pair>, third: Vec<Pair>, low: Vec<Pair>, extra: Vec<Pair>, steps: Vec<Point>, cuts: Vec<Cut> }
 
 pub struct Record { voice: Stereo, music: Stereo, mix: Stereo, notes: str }
 
 /// What is set for the whole song, after `all`, and what for its verses, after `each` or `verse N`.
-priv const SONG_WISHES: str = "|match|warm|hp|air|gain|high|duck|trim|echo_beats|"
-priv const VERSE_WISHES: str = "|over|body|wide|third|low|plate|hall|echo|"
+priv const SONG_WISHES: str = "|match|warm|hp|air|gain|high|duck|trim|echo_beats|plate_seconds|hall_seconds|wet|chop_beats|beat_at|"
+priv const VERSE_WISHES: str = "|over|body|wide|third|low|room|plate|hall|echo|throw|slap|swell|spread|phone|far|tuned|machine|robot|chop|behind|"
+/// What may also be set between any two moments, after `part A-B`.
+priv const PART_WISHES: str = "|wide|third|low|room|plate|hall|echo|throw|slap|swell|spread|phone|far|tuned|machine|robot|chop|behind|"
 
 priv fn parse_guide(text: str) -> Guide fails { Unreadable } {
     let g = Guide { start: 0.0, tone: [], all: [] }
@@ -38,7 +43,7 @@ priv fn parse_guide(text: str) -> Guide fails { Unreadable } {
 }
 
 priv fn parse_wishes(text: str) -> Wishes fails { Unreadable } {
-    let o = Wishes { bpm: 120.0, all: Map.new(), each: Map.new(), verses: Map.new() }
+    let o = Wishes { bpm: 120.0, all: Map.new(), each: Map.new(), verses: Map.new(), parts: [] }
     for l in text.lines() {
         let w = words_of(l)
         if w.is_empty() { continue }
@@ -46,15 +51,26 @@ priv fn parse_wishes(text: str) -> Wishes fails { Unreadable } {
             o.bpm = decimal(w[1])?
             continue
         }
-        let from: u64 = if w[0] == "verse" { 2 } else { 1 }
-        if !among("|all|each|verse|", w[0]) || w.len() < from || (w.len() - from) % 2 != 0 { fail Unreadable { why: "record.txt: cannot read `$l`" } }
+        let from: u64 = if w[0] == "verse" || w[0] == "part" { 2 } else { 1 }
+        if !among("|all|each|verse|part|", w[0]) || w.len() < from || (w.len() - from) % 2 != 0 { fail Unreadable { why: "record.txt: cannot read `$l`" } }
         let m: Map<str, f64> = Map.new()
         for k in 0..(w.len() - from) / 2 {
             let name = w[from + 2 * k].clone()
-            let (here, there, other) = if w[0] == "all" { (SONG_WISHES, VERSE_WISHES, "each` or `verse N") } else { (VERSE_WISHES, SONG_WISHES, "all") }
+            let (here, there, other) = if w[0] == "all" { (SONG_WISHES, VERSE_WISHES, "each` or `verse N") } else { (if w[0] == "part" { PART_WISHES } else { VERSE_WISHES }, SONG_WISHES, "all") }
             if among(there, name) { fail Unreadable { why: "record.txt: `$name` belongs after `$other`, not after `${w[0]}`" } }
             if !among(here, name) { fail Unreadable { why: "record.txt: there is no `$name`" } }
-            m.insert(name, decimal(w[from + 2 * k + 1])?)
+            let v = decimal(w[from + 2 * k + 1])?
+            if among(PART_WISHES, name) && (v < 0.0 || v > 1.0) { fail Unreadable { why: "record.txt: `$name` goes from 0 to 1, not $v" } }
+            if name == "wet" && (v < 0.0 || v > 3.0) { fail Unreadable { why: "record.txt: `wet` goes from 0 to 3, not $v" } }
+            m.insert(name, v)
+        }
+        if w[0] == "part" {
+            let ends = std.text.split(w[1], "-")
+            if ends.len() != 2 { fail Unreadable { why: "record.txt: `part` needs two moments in seconds, such as `part 35.2-36.1 phone 1`" } }
+            let part = Moment { a: decimal(ends[0])?, z: decimal(ends[1])?, wish: m }
+            if part.z <= part.a { fail Unreadable { why: "record.txt: in `$l` the end comes before the start" } }
+            o.parts.push(part)
+            continue
         }
         if w[0] == "all" { o.all = m } else if w[0] == "each" { o.each = m } else { o.verses.insert(decimal(w[1])?.to_u64(), m) }
     }
@@ -66,6 +82,7 @@ pub fn Wishes.song(w: Wishes, name: str, plain: f64) -> f64 { w.all.get_cloned(n
 pub fn Wishes.wants(w: Wishes, name: str) -> bool {
     if (w.each.get_cloned(name) ?? 0.0) > 0.0 { return true }
     for m in w.verses.values() { if (m.get_cloned(name) ?? 0.0) > 0.0 { return true } }
+    for p in w.parts { if (p.wish.get_cloned(name) ?? 0.0) > 0.0 { return true } }
     false
 }
 pub fn Wishes.verse(w: Wishes, n: u64, name: str, plain: f64) -> f64 {
@@ -216,6 +233,14 @@ priv fn riding(v: Vec<Verse>, w: Wishes, name: str, n: u64) -> Vec<f32> {
             o[i] = most(o[i].to_f64(), k * clamp(least((t - s.a + 0.15) / 0.12, (s.z + 0.25 - t) / 0.12) + 0.5, 0.0, 1.0)).to_f32()
         }
     }
+    // A part has the last word on its stretch.
+    for p in w.parts {
+        let k = p.wish.get_cloned(name) ?? continue
+        for i in (most(p.a - 0.03, 0.0) * RATE).to_u64()..std.num.min(((p.z + 0.03) * RATE).to_u64(), n) {
+            let t = i.to_f64() / RATE
+            o[i] = lerp(o[i].to_f64(), k, clamp(least((t - p.a) / 0.04, (p.z - t) / 0.04) + 0.5, 0.0, 1.0)).to_f32()
+        }
+    }
     o
 }
 
@@ -254,6 +279,9 @@ priv fn level_of(x: Vec<f32>, a: f64, z: f64) -> f64 {
 
 priv fn shifted(y: Stereo, line: Vec<Point>) -> Stereo { times_line(y, changed(drawn(line, y.len(), 0.0)) { v => from_db(v) }) }
 
+/// Turns his body down by a line of dB.
+priv fn thinned(y: Stereo, line: Vec<f32>) -> Stereo { both_ways(y, still(y, .Band, 1, 130.0, 750.0)) { i, a, m => a - m * (1.0 - from_db(line[i].to_f64())) } }
+
 priv fn produce(stems: Stems, back: Vec<Pair>, curve: Vec<Point>, g: Guide, w: Wishes) -> Record needs { std.tasks.Tasks } {
     let n = back.len()
     let b = split_pairs(back, n)
@@ -270,16 +298,17 @@ priv fn produce(stems: Stems, back: Vec<Pair>, curve: Vec<Point>, g: Guide, w: W
     add_at(mut y, done[2], 0.85) { i => wide[i].to_f64() }
     add_at(mut y, done[3], -0.45) { i => third[i].to_f64() }
     add_scaled(mut y, done[4], 1.0, 1.0) { i => low[i].to_f64() * clamp((pitch[i].to_f64() - 55.0) / 4.0, 0.0, 1.0) }
-    if stems.extra.len() > 0 { add_scaled(mut y, done[5], 0.9, 0.9) { _i => 1.0 } }
-    // A wish opens the door to the room, so what already rings in there may die away. The echo answers only in the gaps.
-    let busy = averaged(highest(envelope(lead, 0.12), samples_in(0.15)), samples_in(0.12))
-    let plate = riding(v, w, "plate", n)
-    let hall = riding(v, w, "hall", n)
-    let echo = riding(v, w, "echo", n)
-    let dry = y.clone()
-    add_scaled(mut y, plated(times_line(dry, plate), 0.9, 0.022, 1), 1.0, 1.0) { _i => 1.0 }
-    add_scaled(mut y, plated(times_line(lead, hall), 2.3, 0.035, 2), 1.0, 1.0) { _i => 1.0 }
-    add_scaled(mut y, echoed(times_line(lead, echo), 60.0 / w.bpm * w.song("echo_beats", 1.5)), 1.0, 1.0) { i => (1.0 - 0.8 * clamp(busy[i].to_f64() / 0.05, 0.0, 1.0)) }
+    if stems.extra.len() > 0 {
+        let behind = riding(v, w, "behind", n)
+        add_scaled(mut y, worn(done[5], Vec.filled(n, 0.0f32), behind), 0.9, 0.9) { i => 1.0 - 0.55 * behind[i].to_f64() }
+    }
+    if stems.cuts.len() > 0 { y = in_pieces(y, stems.cuts) }
+    let robot = riding(v, w, "robot", n)
+    if any(robot) { y = robotic(y, drawn(stems.steps, n, g.start), robot) }
+    let chop = riding(v, w, "chop", n)
+    if any(chop) { y = chopped(y, chop, 60.0 / w.bpm * w.song("chop_beats", 0.25), w.song("beat_at", 0.0)) }
+    y = worn(y, riding(v, w, "phone", n), riding(v, w, "far", n))
+    let wet = around(y, lead, v, w, g)
     // The music makes room for his words while he sings.
     let on = averaged(highest(changed(envelope(y, 0.12)) { e => clamp(e / 0.06, 0.0, 1.0) }, samples_in(0.12)), samples_in(0.35))
     let duck = w.song("duck", 0.22)
@@ -301,8 +330,7 @@ priv fn produce(stems: Stems, back: Vec<Pair>, curve: Vec<Point>, g: Guide, w: W
         down.push(most(less * w.song("trim", 1.35), -12.0))
     }
     let line = drawn(stepped_line(v, down), n, 0.0)
-    y = both_ways(y, still(y, .Band, 1, 130.0, 750.0)) { i, a, m => a - m * (1.0 - from_db(line[i].to_f64())) }
-    y = shifted(y, stepped_line(v, up))
+    y = shifted(thinned(y, line), stepped_line(v, up))
     // The body cut takes some of the words with it: give half of that back.
     let left = heard_in(y, 700.0, 5000.0)
     let again: Vec<f64> = []
@@ -311,12 +339,16 @@ priv fn produce(stems: Stems, back: Vec<Pair>, curve: Vec<Point>, g: Guide, w: W
         again.push(more)
     }
     y = shifted(y, stepped_line(v, again))
+    // What rings around him moves with him, but his words alone set the level.
+    wet = shifted(shifted(thinned(wet, line), stepped_line(v, up)), stepped_line(v, again))
     let gain = w.song("gain", 0.8)
-    let sum = squeezed(both_ways(music, y) { _i, a, c => gain * (a + c) }, 1.6, 2.0, 0.03, 0.2)
+    let voice = both_ways(y, wet) { _i, a, c => a + c }
+    let sum = squeezed(both_ways(music, voice) { _i, a, c => gain * (a + c) }, 1.6, 2.0, 0.03, 0.2)
     let (mix, held) = under_ceiling(filtered(sum, .Low, 4, 19000.0, 0.0))
     let notes = "peaks held ${fixed(-held, 1)} dB\n"
     let a = heard_in(y, 700.0, 5000.0)
     let c = heard_in(y, 150.0, 700.0)
-    for s in v { notes.push("verse ${s.n}, ${fixed(s.a, 0)} to ${fixed(s.z, 0)} s: words ${fixed(level_of(a, s.a, s.z) - level_of(music_words, s.a, s.z), 1)} dB over the music, body ${fixed(level_of(c, s.a, s.z) - level_of(music_body, s.a, s.z), 1)}\n") }
-    Record { voice: y, music, mix, notes }
+    let rings = heard_in(wet, 700.0, 5000.0)
+    for s in v { notes.push("verse ${s.n}, ${fixed(s.a, 0)} to ${fixed(s.z, 0)} s: words ${fixed(level_of(a, s.a, s.z) - level_of(music_words, s.a, s.z), 1)} dB over the music, body ${fixed(level_of(c, s.a, s.z) - level_of(music_body, s.a, s.z), 1)}, effects ${fixed(level_of(rings, s.a, s.z) - level_of(music_words, s.a, s.z), 1)}\n") }
+    Record { voice, music, mix, notes }
 }

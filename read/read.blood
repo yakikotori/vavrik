@@ -58,10 +58,12 @@ priv fn read_song(dir: str, vocal: str, music: str, lyrics: str) -> str needs { 
     let _ = std.sys.Fs.copy_file(music, "$dir/backing.wav")?
     std.sys.Fs.write_atomic("$dir/lead.txt", score_text(words, tune, down, power, levels_of(words, mid)))?
     std.sys.Fs.write_atomic("$dir/harmony.txt", harmony)?
-    std.sys.Fs.write_atomic("$dir/record.txt", record_text(bpm, power))?
     std.sys.Fs.write_atomic("$dir/doubts.txt", doubts)?
     std.sys.Fs.write_atomic("$dir/mix.txt", "backing backing.wav 0\ntrack lead m 0 0\nthroat 14.8\nstudio 1\nlife 1\nflesh 1\nflow 1\noffset ${fixed(offset, 4)}\nlength ${fixed(back.len().to_f64() / RATE, 2)}\n")?
     std.sys.Fs.write_atomic("$dir/guide.txt", guide_text(opened(dir)?, y, starts))?
+    let scenes = scenes_of(parse_guide(std.sys.Fs.read_text("$dir/guide.txt")?)?, split_pairs(back, back.len()))
+    std.sys.Fs.write_atomic("$dir/record.txt", record_text(bpm, scenes))?
+    let _ = choose_effects(dir, vocal, true)?
     "made $dir: ${words.len()} syllables in ${starts.len()} verses, about ${fixed(bpm, 1)} beats a minute, sung ${down / 12} octaves below the singer\n${if ringing { "echo or reverb was taken off the singer before listening\n" } else { "" }}${if trust < 0.01 { "he heard the words clearly" } else if trust < 0.03 { "he heard most words well, some lines may be misplaced" } else { "he heard the words badly: expect a good part of them to be misplaced. A cleaner vocal track would help" }}\nnot sure of the time of $times and the note of $pitches; $dir/doubts.txt lists them, but not every mistake. Check those first, then `vavrik song $dir`\n"
 }
 

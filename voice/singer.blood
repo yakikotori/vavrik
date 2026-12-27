@@ -12,6 +12,8 @@ pub struct Frame {
     bw: [f64; 3] = [80.0, 100.0, 150.0],
     voice: f64 = 0.0, breath: f64 = 0.0, nasal: f64 = 0.0, shut: f64 = 0.0,
     hz: f64 = 200.0, rd: f64 = 1.0, croak: f64 = 0.0, sac: f64 = 0.0,
+    /// An even, exact octave below, as no living cords make it.
+    machine: f64 = 0.0,
     /// Which harmonic whistles, and how loudly.
     partial: f64 = 0.0, whistle: f64 = 0.0,
     /// Place, gap and progress of the consonant gestures under way. Neighbours overlap, and each keeps its own
@@ -25,7 +27,7 @@ priv fn between(a: Frame, b: Frame, u: f64) -> Frame {
     Frame {
         f: lerp3(a.f, b.f, u), bw: lerp3(a.bw, b.bw, u), voice: lerp(a.voice, b.voice, u), breath: lerp(a.breath, b.breath, u),
         nasal: lerp(a.nasal, b.nasal, u), shut: lerp(a.shut, b.shut, u), hz: lerp(a.hz, b.hz, u), rd: lerp(a.rd, b.rd, u),
-        croak: lerp(a.croak, b.croak, u), sac: lerp(a.sac, b.sac, u), partial: lerp(a.partial, b.partial, u),
+        croak: lerp(a.croak, b.croak, u), machine: lerp(a.machine, b.machine, u), sac: lerp(a.sac, b.sac, u), partial: lerp(a.partial, b.partial, u),
         whistle: lerp(a.whistle, b.whistle, u), grip: a.grip
     }
 }
@@ -409,6 +411,8 @@ priv fn plan(song: Song, acts: Vec<Act>, voice: Voice) -> Plan {
     let rng = Rng.new(voice.seed + 77)
     let whim = Rng.new(voice.seed + 400)
     let near: u64 = 1
+    let near_nail: u64 = 1
+    let near_low: u64 = 1
     let start: u64 = 0
     let life = voice.life
     let sway = Unrest.new(voice.seed + 501, 1.6, CR)
@@ -602,6 +606,7 @@ priv fn plan(song: Song, acts: Vec<Act>, voice: Voice) -> Plan {
             wander += (rng.next() * 0.09 - wander) * 0.02
             let dip = if g[3] > 0.0 && g[0] > 0.0 { -0.3 * (1.0 - 0.5 * voice.flow) * g[3] } else { 0.0 }
             let m = line + bored + scoop + sag + vib * (2.0 * PI * 4.6 * age).sin() + wander + dip
+            if song.nailed.len() > 0 { m = lerp(m, song.notes[now].midi, follow(song.nailed, t, mut near_nail)) }
             let tone = m + voice.transpose
             let hz = 440.0 * std.f64.pow(2.0, (tone - 69.0) / 12.0)
 
@@ -677,6 +682,7 @@ priv fn plan(song: Song, acts: Vec<Act>, voice: Voice) -> Plan {
                 shut: g[3],
                 hz,
                 rd: lerp(press, yielding, voice.flesh),
+                machine: if song.doubled.len() > 0 { follow(song.doubled, t, mut near_low) } else { 0.0 },
                 croak: least(song.notes[now].croak + voice.croak * (0.35 + 0.75 * hit + 0.5 * push + 0.5 * ending) + fry + 0.4 * broken + snap + 0.2 * most(strain - 0.5, 0.0), 1.0),
                 sac: air * voice.sac * (1.0 + 0.4 * pump),
                 partial,

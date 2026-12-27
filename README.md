@@ -31,6 +31,8 @@ The result is `hello/mix.wav`, with his voice alone in `hello/voice.wav`. Pitche
     vavrik check SONG            what he cannot sing, or sings badly
     vavrik song SONG             sing and mix it
     vavrik record SONG           sing it in parts and mix it like a record: record/mix.wav
+    vavrik effects SONG [write]  which effects suit each verse, and why (`vavrik guide effects`)
+    vavrik moments SONG SINGER.wav DIR  each effect on another singer's voice, then the same moment sung by him
     vavrik band SONG             his own instruments play band.txt (`vavrik guide band` explains it)
     vavrik read SONG SINGER.wav MUSIC.wav LYRICS.txt
                                  make a song from another singer's track
@@ -51,6 +53,7 @@ It is a first draft, not a finished cover. On four test songs, 80 to 94 % of the
 - **Hisses** (`voice/synth.blood`): `s`, `f`, `t` and the like are noise released where the gap is, so the mouth in front colours it.
 - **Movement** (`voice/singer.blood`): when the tongue and lips move, how sounds run into each other, slides and vibrato.
 - **Performance** (`voice/perform.blood`): which notes of a phrase matter, and where to put the effort.
+- **Effects** (`effects/space.blood`, `effects/wear.blood`): rooms, plates and halls are sixteen loops that feed each other and drift by about a cent. `effects/advice.blood` picks them by how crowded the words are, how loud the music is and how the verses compare. `effects/machine.blood` makes him a machine on purpose (nailed pitch, an octave below, a vocoder, a chopped rhythm), and `effects/spot.blood` finds what was done to another singer's voice.
 
 ## A song folder
 
@@ -62,9 +65,10 @@ It is a first draft, not a finished cover. On four test songs, 80 to 94 % of the
   - `flow 1`: sounds run into each other at the pace of a singing mouth.
   - `round`, `gentle` and `clear` are usually left out.
 - `NAME.txt` and `NAME.curve` for each track: the score, and the pitch he follows if there is one.
-- `record.txt`: how `vavrik record` mixes. `bpm`; then `all` for the whole song, `each` for every verse, `verse N` for one. `over` is how many dB his words lie over the music (6 to 8 works well), `body` the most his low part may; `wide` doubles, `third` harmony, `low` octave below, `plate`, `hall`, `echo`; `match` how far his tone is pulled to a reference (keep it low), `warm`, `air`, `hp`, `gain`. `match`, `warm`, `air`, `hp`, `gain`, `high`, `duck`, `trim` and `echo_beats` go after `all`, the others after `each` or `verse N`. `third` needs the key in `harmony.txt`.
+- `record.txt`: how `vavrik record` mixes. `bpm`; then `all` for the whole song, `each` for every verse, `verse N` for one. `over` is how many dB his words lie over the music (6 to 8 works well), `body` the most his low part may; `wide` doubles, `third` harmony, `low` octave below; the effects are `room`, `plate`, `hall`, `echo`, `throw`, `slap`, `swell`, `spread`, `phone` and `far`; `tuned`, `machine`, `robot`, `chop` and `behind` make him a machine or move his extra tracks away; `part A-B` sets them between two moments; `match` how far his tone is pulled to a reference (keep it low), `warm`, `air`, `hp`, `gain`. `match`, `warm`, `air`, `hp`, `gain`, `high`, `duck`, `trim`, `wet`, `plate_seconds`, `hall_seconds` and `echo_beats` go after `all`, the others after `each` or `verse N`. `third` needs the key in `harmony.txt`.
 - `guide.txt`: written by `vavrik measure` from a reference singer's track: when each syllable starts and ends, its verse, its loudness, and the overall tone. No sound is taken from it.
 - `harmony.txt`: `SECONDS KEY` lines, 0 for C up to 11 for B.
+- `cuts.txt`: if you want a cut-up ending, slices of his finished voice pasted elsewhere, `AT FROM SECONDS [LOUD]`.
 - `doubts.txt`: written by `vavrik read`: what it was not sure of, and where effects lie on the singer's voice.
 
 ## Score format

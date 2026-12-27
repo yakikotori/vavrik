@@ -1,0 +1,142 @@
+namespace vavrik
+
+// His voice made into a machine on purpose: nailed pitch, a robot's tone, a cut-up rhythm. Never on unless a song asks.
+
+/// How much of a wish holds, as a line in the song's own time, for the singer rather than the mixer.
+priv fn asked_line(g: Guide, w: Wishes, name: str, offset: f64, end: f64) -> Vec<Point> {
+    if !w.wants(name) { return [] }
+    let o: Vec<Point> = []
+    let r = riding(verses_of(g), w, name, samples_in(most(end + offset, 0.1) + 1.0))
+    let t = 0.0
+    while t < end + 0.5 {
+        let i = most((t + offset) * RATE, 0.0).to_u64()
+        o.push(Point { t, v: if i < r.len() { r[i].to_f64() } else { 0.0 } })
+        t += 0.005
+    }
+    o
+}
+
+/// The written notes as a line of steps.
+priv fn steps_in(song: Song) -> Vec<Point> {
+    let o: Vec<Point> = []
+    for n in song.notes {
+        if o.len() > 0 { o.push(Point { t: n.at - 0.002, v: o[o.len() - 1].v }) }
+        o.push(Point { t: n.at, v: n.midi })
+    }
+    o
+}
+
+priv const BANDS: u64 = 26
+
+/// A vocoder: his mouth shapes a plain synthetic tone on the written notes. His own `s` and `t` stay, so words can still be followed.
+priv fn robotic(y: Stereo, steps: Vec<f32>, amount: Vec<f32>) -> Stereo needs { std.tasks.Tasks } {
+    let n = y.len()
+    let x = middle(y)
+    let own = sung_level(y)
+    let tone = Vec.with_capacity<f32>(n)
+    let turn: [f64; 3] = [0.0, 0.37, 0.71]
+    for i in 0..n {
+        let hz = 440.0 * std.f64.pow(2.0, (steps[i].to_f64() - 69.0) / 12.0)
+        let v = 0.0
+        for k in 0..3u64 {
+            // The note, a hair beside it, and the octave above.
+            let step = hz * (if k == 0 { 1.0 } else if k == 1 { 1.003 } else { 2.0 }) / RATE
+            turn[k] += step
+            if turn[k] >= 1.0 { turn[k] -= 1.0 }
+            let u = turn[k]
+            // A saw whose jump is rounded, so it does not fold back.
+            let edge = if u < step { let q = u / step; q + q - q * q - 1.0 } else if u > 1.0 - step { let q = (u - 1.0) / step; q * q + q + q + 1.0 } else { 0.0 }
+            v += (2.0 * u - 1.0 - edge) * (if k == 2 { 0.4 } else { 0.5 })
+        }
+        tone.push(v.to_f32())
+    }
+    let ids: Vec<u64> = []
+    for k in 0..BANDS { ids.push(k) }
+    let parts = std.tasks.par_map(ids) { k =>
+        let lo = 130.0 * std.f64.pow(7600.0 / 130.0, k.to_f64() / BANDS.to_f64())
+        let hi = 130.0 * std.f64.pow(7600.0 / 130.0, (k + 1).to_f64() / BANDS.to_f64())
+        let c = butter(.Band, 2, lo, hi)
+        let shape = averaged(averaged(changed(filter_one(x, c)) { v => v.abs() }, samples_in(0.012)), samples_in(0.008))
+        let carrier = filter_one(tone, c)
+        let sum = 0.0
+        for v in carrier { sum += v.to_f64() * v.to_f64() }
+        let g = 1.0 / most((sum / n.to_f64()).sqrt(), 0.00001)
+        let o = Vec.with_capacity<f32>(n)
+        for i in 0..n { o.push((carrier[i].to_f64() * shape[i].to_f64() * g).to_f32()) }
+        o
+    }
+    let sum: Vec<f32> = Vec.filled(n, 0.0f32)
+    for p in parts { for i in 0..n { sum[i] = sum[i] + p[i] } }
+    let out = Stereo { l: sum.clone(), r: sum }
+    let level = own / most(sung_level(out), 0.000001)
+    let hiss = filtered(y, .High, 2, 5200.0, 0.0)
+    let all = both_ways(out, hiss) { _i, a, b => a * level + 0.6 * b }
+    both_ways(y, all) { i, a, b => lerp(a, b, amount[i].to_f64()) }
+}
+
+/// Lets him through in even bites: open for the first part of each step, then shut. `first` is where a beat falls.
+priv fn chopped(y: Stereo, amount: Vec<f32>, step: f64, first: f64) -> Stereo {
+    let s = clamp(step, 0.03, 4.0)
+    each_way(y) { i, v =>
+        let turn = (i.to_f64() / RATE - first) / s
+        let at = (turn - turn.floor()) * s
+        let open = clamp(least(at / 0.004, (0.62 * s - at) / 0.006 + 1.0), 0.0, 1.0)
+        v * (1.0 - amount[i].to_f64() * (1.0 - open))
+    }
+}
+
+/// A slice of his own finished voice, taken `from` one moment and put `at` another.
+@derive(Copy)
+pub struct Cut { at: f64, from: f64, len: f64, loud: f64 }
+
+/// Lines of `AT FROM SECONDS [LOUD]`, all in seconds of the recording.
+priv fn parse_cuts(text: str) -> Vec<Cut> fails { Unreadable } {
+    let o: Vec<Cut> = []
+    for l in text.lines() {
+        let w = words_of(l)
+        if w.is_empty() { continue }
+        if w.len() < 3 || w.len() > 4 { fail Unreadable { why: "cuts.txt: `$l` should be `AT FROM SECONDS`, and how loud from 0 to 1 if you like" } }
+        let c = Cut { at: decimal(w[0])?, from: decimal(w[1])?, len: decimal(w[2])?, loud: if w.len() == 4 { decimal(w[3])? } else { 1.0 } }
+        if c.at < 0.0 || c.from < 0.0 || c.len < 0.02 || c.len > 8.0 || c.loud < 0.0 || c.loud > 2.0 { fail Unreadable { why: "cuts.txt: `$l` cannot be cut; a slice lasts 0.02 to 8 seconds" } }
+        if o.len() > 0 && c.at < o[o.len() - 1].at { fail Unreadable { why: "cuts.txt: `$l` comes before the line above it; put them in order" } }
+        o.push(c)
+    }
+    o
+}
+
+/// Puts the slices in. Between the first and the last of a run he is otherwise silent; a pause of two seconds ends a run.
+priv fn in_pieces(y: Stereo, cuts: Vec<Cut>) -> Stereo {
+    let n = y.len()
+    let o = y.clone()
+    let own = sung_level(y)
+    let k: u64 = 0
+    while k < cuts.len() {
+        let j = k
+        while j + 1 < cuts.len() && cuts[j + 1].at - cuts[j].at - cuts[j].len < 2.0 { j += 1 }
+        for i in (cuts[k].at * RATE).to_u64()..std.num.min(((cuts[j].at + cuts[j].len) * RATE).to_u64(), n) {
+            o.l[i] = 0.0f32
+            o.r[i] = 0.0f32
+        }
+        k = j + 1
+    }
+    for c in cuts {
+        let from = (c.from * RATE).to_u64()
+        let to = (c.at * RATE).to_u64()
+        let size = samples_in(c.len + 0.003)
+        let sum = 0.0
+        let peak = 0.0
+        for i in 0..size { if from + i < n {
+            let v = (y.l[from + i].to_f64() + y.r[from + i].to_f64()) / 2.0
+            sum += v * v
+            peak = most(peak, v.abs())
+        } }
+        let g = c.loud * least(1.2 * own / most((sum / size.to_f64()).sqrt(), 0.00001), 4.2 * own / most(peak, 0.00001))
+        for i in 0..size {
+            if from + i >= n || to + i >= n { break }
+            let edge = clamp(least(i.to_f64(), (size - 1 - i).to_f64()) / 144.0, 0.0, 1.0) * g
+            o.l[to + i] = (o.l[to + i].to_f64() + y.l[from + i].to_f64() * edge).to_f32()
+            o.r[to + i] = (o.r[to + i].to_f64() + y.r[from + i].to_f64() * edge).to_f32()
+        }
+    }
+    o
+}

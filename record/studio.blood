@@ -238,56 +238,6 @@ priv fn bell(mut r: Rng) -> f64 {
     (-2.0 * most(a, 0.000000000001).ln()).sqrt() * (PI * b).cos()
 }
 
-/// The ring of a metal plate, `seconds` long, starting `wait` seconds after the sound.
-priv fn plated(y: Stereo, seconds: f64, wait: f64, seed: u64) -> Stereo {
-    let r = Rng.new(seed)
-    let n = (seconds * 1.2 * RATE).to_u64()
-    let e = Stereo { l: Vec.filled(n, 0.0f32), r: Vec.filled(n, 0.0f32) }
-    let layers: [(f64, f64, f64); 3] = [(200.0, 1200.0, 1.0), (1200.0, 4000.0, 0.85), (4000.0, 11000.0, 0.5)]
-    for (lo, hi, k) in layers {
-        let noise = Stereo { l: [], r: [] }
-        for _ in 0..n {
-            noise.l.push(bell(mut r).to_f32())
-            noise.r.push(bell(mut r).to_f32())
-        }
-        e = both_ways(e, filtered(noise, .Band, 2, lo, hi)) { i, a, b =>
-            let t = i.to_f64() / RATE
-            a + b * (-6.9 * t / (seconds * k)).exp()
-        }
-    }
-    let rise = each_way(e) { i, v => v * least(1.0, i.to_f64() / RATE / 0.012) }
-    let x = middle(filtered(filtered(y, .High, 2, 300.0, 0.0), .Low, 2, 9000.0, 0.0))
-    let late = (wait * RATE).to_u64()
-    let moved: Vec<f32> = Vec.filled(x.len(), 0.0f32)
-    for i in late..x.len() { moved[i] = x[i - late] }
-    Stereo { l: convolved(moved, evenly(rise.l), 0), r: convolved(moved, evenly(rise.r), 0) }
-}
-
-priv fn evenly(x: Vec<f32>) -> Vec<f64> {
-    let sum = 0.0
-    for v in x { sum += v.to_f64() * v.to_f64() }
-    let o = widen(x)
-    for i in 0..o.len() { o[i] = o[i] / sum.sqrt() }
-    o
-}
-
-/// Four echoes on the beat, from side to side.
-priv fn echoed(y: Stereo, beat: f64) -> Stereo {
-    let x = middle(filtered(filtered(y, .High, 2, 450.0, 0.0), .Low, 2, 4500.0, 0.0))
-    let d = (beat * RATE).to_u64()
-    let o = Stereo { l: Vec.filled(x.len(), 0.0f32), r: Vec.filled(x.len(), 0.0f32) }
-    let g = 1.0
-    for k in 1..5u64 {
-        for i in k * d..x.len() {
-            let v = x[i - k * d].to_f64() * g
-            o.l[i] = (o.l[i].to_f64() + v * (if k % 2 == 0 { 1.0 } else { 0.35 })).to_f32()
-            o.r[i] = (o.r[i].to_f64() + v * (if k % 2 == 1 { 1.0 } else { 0.35 })).to_f32()
-        }
-        g *= 0.35
-    }
-    o
-}
-
 /// Keeps every peak, also those between the samples, under 0.84. Returns how far it had to hold, in dB.
 priv fn under_ceiling(x: Stereo) -> (Stereo, f64) {
     let h = quarter(4.0)

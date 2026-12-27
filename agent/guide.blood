@@ -13,6 +13,7 @@ LOOP
   vavrik check SONG                   everything wrong or risky, without singing
   vavrik song SONG                    sings all: mix.wav, voice.wav, then measures it
   vavrik record SONG                  finished record in SONG/record (needs record.txt and guide.txt; 1-2 minutes)
+  vavrik effects SONG [SINGER.wav] [write]  which effects suit each verse, and why; `write` puts them into record.txt. See `vavrik guide effects`
   vavrik undo SONG                    back to before the last `do`, `set` or `measure`; again goes further back
   vavrik new SONG [BACKING.wav]       empty song in his current voice; the backing must be 48 kHz
   vavrik read SONG SINGER.wav MUSIC.wav LYRICS.txt  new song from another singer: finds when each word is sung and on which note, see READING
@@ -73,6 +74,51 @@ HOUSE RULES
   His words lie 6 to 8 dB over the music, his body 1 to 4 dB.
   From another singer take only tune, timing and stress, never tone or recordings.
   Numbers find mistakes; only a person's ears approve a song.
+"#
+
+/// Which effect does what, and when.
+priv const EFFECTS_GUIDE: str = r#"VAVRIK'S EFFECTS
+Only `vavrik record` puts them on. Start with `vavrik effects SONG write`, record, then change single things in SONG/record.txt.
+Each goes from 0 to 1, after `each`, `verse N` or `part 35.2-36.1` (seconds in the recording; a part has the last word).
+
+EFFECT  USUAL       WHAT IT DOES                               USE IT                                      NOT
+room    0.1-0.25    a small room, dies at once                 crowded words; so he is not glued on top    alone in a big chorus: sounds small
+plate   0.15-0.25   dense bright ring, no walls                nearly always, the main ring of a singer    more than 0.3 on crowded words
+hall    0.1-0.25    far walls, long dark ring                  slow words, bridges, bare music, endings    fast words: they run together
+echo    0.05-0.15   repeats on the beat, side to side          words with gaps between them                 crowded words
+throw   0.2-0.5     echo on the last word before a pause only  ends of lines, any tempo                    where the next line starts at once
+slap    0.05-0.2    one short dark echo right behind           fast, dry, rhythmic verses: thicker         together with much hall
+spread  0.1-0.3     two copies a hair off pitch, at the sides  choruses, hooks                             calm verses: keep them narrow, for contrast
+swell   0.3-0.7     the next word rung backwards, rising       into a chorus after a pause of 0.5 s        more than two or three times a song
+phone   1           a telephone: no lows, no highs             an intro, a break, one answering line       a whole song, or the biggest moment
+far     0.5-1       moves him away: dimmer, softer, more hall  background lines, a cry from far off        words that matter
+
+MADE INTO A MACHINE, ON PURPOSE. Only where the song asks for it, mostly with `part`; his normal voice never needs these.
+tuned   1           pitch nailed to the written notes, no slides  modern pop, a cold line                     a tender line; wrong notes stand out
+machine 0.5-0.9     an exact tone an octave below shows through   the last lines before a drop, a threat      a whole song: it tires
+robot   0.6-1       a vocoder: his mouth, a synthetic tone        a hook, an answer, a spoken line            words nobody knows yet: they blur
+chop    1           cut into even bites on the beat               held notes, endings                         crowded words
+behind  1           puts the extra tracks of a song far away      a cry, a shout                              his main line, it leaves that alone
+`tuned` and `machine` are sung that way, the others are done to the recording. machine sounds best with tuned 1.
+After `all`: chop_beats 0.25 (length of one bite and its pause), beat_at (a second on which a beat falls, for chop).
+SONG/cuts.txt pastes slices of his finished voice elsewhere, as cut-up endings do: AT FROM SECONDS [LOUD], one per line, in order of AT.
+Between slices of one run he is silent.
+
+Doubles sung by himself are `wide`, not an effect: 0.4 in choruses, 0.12 where a verse should grow.
+After `all`: wet 1 (0..3, everything that rings, at once), plate_seconds, hall_seconds, echo_beats.
+
+HOW TO DECIDE
+  Pace first: over 5 syllables a second a room and throws, 3 to 5 a plate, under 3 hall and echo.
+  Then the music: what rings must lie near the music to be heard at all. `record` prints it for each verse as `effects`: -4 to -8 dB
+  is felt, under -12 he sounds dry, over -3 he drowns. Where the music stops, use less.
+  Then contrast: a chorus feels big because the verse before it was closer and narrower. Never give every verse everything.
+  Ring times follow the tempo: a plate of about 3 beats, a hall of about 6. They should be gone before the next line.
+  The original singer is a hint, not a rule: SINGER.wav shows where that voice was doubled, echoed or thinned out. Many originals are nearly dry.
+  Words stay clear on their own: what rings steps back while he sings, and no `s` goes into it. If words blur, lower hall first, then plate.
+  `vavrik effects SONG SINGER.wav` names each moment where something was done to the singer and the line that does it to him. It only
+  measures: an octave below may be a second voice, a thin moment may just be soft singing, and it misses some. `vavrik moments SONG SINGER.wav DIR` cuts each
+  one into a file, first the singer, then him. A person should hear that before it is believed.
+  Numbers cannot tell taste. Give a person a version with `wet 0.6` and one with `wet 1.4` and let them choose.
 "#
 
 /// How to write for his instruments.

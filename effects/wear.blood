@@ -1,0 +1,182 @@
+namespace vavrik
+
+// Puts the effects on his voice: some change the voice itself, the others add what comes back from around him.
+
+/// The voice through a telephone, or from far away. Each line says how much, moment by moment.
+priv fn worn(y: Stereo, phone: Vec<f32>, far: Vec<f32>) -> Stereo {
+    let o = y.clone()
+    if any(phone) {
+        let own = sung_level(y)
+        // Pressed flat before it goes down the wire, then rounded off: a small speaker, not a broken one.
+        let small = filtered(filtered(squeezed(y, 4.0, -6.0, 0.005, 0.08), .High, 4, 420.0, 0.0), .Low, 4, 3100.0, 0.0)
+        small = each_way(small) { _i, v => (v / own * 0.9).tanh() * own / 0.9 }
+        let g = own / most(sung_level(small), 0.000001)
+        o = both_ways(o, filtered(small, .Low, 2, 3600.0, 0.0)) { i, a, b => lerp(a, b * g, phone[i].to_f64()) }
+    }
+    if any(far) {
+        // Air swallows highs, and no body reaches that far.
+        let dim = filtered(filtered(y, .Low, 1, 2600.0, 0.0), .High, 1, 260.0, 0.0)
+        o = both_ways(o, dim) { i, a, b => lerp(a, b * 0.62, far[i].to_f64()) }
+    }
+    o
+}
+
+priv fn any(x: Vec<f32>) -> bool {
+    for v in x { if v > 0.0 { return true } }
+    false
+}
+
+/// How far what comes back gives way while he sings, 0 to 1. It blooms in the gaps, so his words stay clear.
+priv const YIELD: f64 = 0.4
+
+/// Everything that comes back from around him, without himself.
+priv fn around(y: Stereo, lead: Stereo, v: Vec<Verse>, w: Wishes, g: Guide) -> Stereo needs { std.tasks.Tasks } {
+    let n = y.len()
+    let clean = sent(y)
+    let one = sent(lead)
+    let beat = 60.0 / w.bpm
+    let far = riding(v, w, "far", n)
+    let hall = changed_by(riding(v, w, "hall", n), far) { a, b => most(a, 0.45 * b) }
+    let echo = riding(v, w, "echo", n)
+    let throws = thrown(g, riding(v, w, "throw", n), beat)
+    let names: [str; 7] = ["room", "plate", "hall", "echo", "slap", "swell", "spread"]
+    let all = std.tasks.par_map(names) { name =>
+        let ride = riding(v, w, name, n)
+        if name == "hall" {
+            if any(hall) { rung(times_line(clean, hall), large_hall(w.song("hall_seconds", 2.6))) } else { nothing() }
+        } else if name == "echo" {
+            if any(echo) || any(throws) { answered(times_line(one, changed_by(echo, throws) { a, b => most(a, b) }), beat * w.song("echo_beats", 1.0)) } else { nothing() }
+        } else if !any(ride) { nothing() } else if name == "room" { rung(times_line(clean, ride), small_room()) } else if name == "plate" {
+            rung(times_line(clean, ride), metal_plate(w.song("plate_seconds", 1.4)))
+        } else if name == "slap" { slapped(times_line(one, ride)) } else if name == "swell" { swelling(one, g, ride) } else { spread_out(times_line(filtered(lead, .High, 2, 300.0, 0.0), ride)) }
+    }
+    let busy = averaged(highest(envelope(lead, 0.08), samples_in(0.12)), samples_in(0.14))
+    let wet = w.song("wet", 1.0)
+    let o = Stereo { l: Vec.filled(n, 0.0f32), r: Vec.filled(n, 0.0f32) }
+    for k in 0..names.len() {
+        if all[k].len() == 0 { continue }
+        let gives = if names[k] == "echo" { 0.65 } else if among("|room|slap|spread|swell|", names[k]) { 0.0 } else { YIELD }
+        add_scaled(mut o, all[k], 1.0, 1.0) { i => wet * (1.0 - gives * clamp(busy[i].to_f64() / 0.06, 0.0, 1.0)) }
+    }
+    o
+}
+
+priv fn nothing() -> Stereo { Stereo { l: [], r: [] } }
+
+priv fn changed_by(a: Vec<f32>, b: Vec<f32>, f: |f64, f64| -> f64) -> Vec<f32> {
+    let o = Vec.with_capacity<f32>(a.len())
+    for i in 0..a.len() { o.push(f(a[i].to_f64(), b[i].to_f64()).to_f32()) }
+    o
+}
+
+/// Moves `ms` late, for a fraction of a sample too.
+priv fn read_at(x: Vec<f32>, t: f64) -> f64 {
+    if t < 0.0 { return 0.0 }
+    let k = t.to_u64()
+    if k + 1 >= x.len() { return 0.0 }
+    lerp(x[k].to_f64(), x[k + 1].to_f64(), t - k.to_f64())
+}
+
+/// Opens only for the last syllable before a pause, so just the ends of lines are thrown out into the echo.
+priv fn thrown(g: Guide, amount: Vec<f32>, beat: f64) -> Vec<f32> {
+    let o: Vec<f32> = Vec.filled(amount.len(), 0.0f32)
+    for i in 0..g.all.len() {
+        let s = g.all[i]
+        let next = if i + 1 < g.all.len() { g.all[i + 1].a } else { s.b + 9.0 }
+        if next - s.b < most(0.8 * beat, 0.35) { continue }
+        let a = most(s.a, s.b - 0.5)
+        for k in (most(a - 0.02, 0.0) * RATE).to_u64()..std.num.min(((s.b + 0.12) * RATE).to_u64(), o.len()) {
+            let t = k.to_f64() / RATE
+            o[k] = (amount[k].to_f64() * clamp(least((t - a) / 0.03 + 0.5, (s.b + 0.12 - t) / 0.06), 0.0, 1.0)).to_f32()
+        }
+    }
+    o
+}
+
+/// Echoes in time with the song, from side to side. Each one is darker, softer at the edges and quieter than the one before.
+priv fn answered(y: Stereo, seconds: f64) -> Stereo {
+    let d = samples_in(clamp(seconds, 0.08, 1.6))
+    let o = Stereo { l: Vec.filled(y.len(), 0.0f32), r: Vec.filled(y.len(), 0.0f32) }
+    let x = middle(filtered(y, .High, 2, 380.0, 0.0))
+    let g = 1.0
+    for k in 1..7u64 {
+        x = filter_one(filter_one(x, butter(.Low, 1, 5200.0, 0.0)), butter(.High, 1, 240.0, 0.0))
+        let soft = widen(x)
+        smeared(mut soft, 211 + 32 * k, 0.45)
+        x = narrow(soft)
+        let near = if k % 2 == 1 { 1.0 } else { 0.38 }
+        for i in k * d..o.len() {
+            let v = x[i - k * d].to_f64() * g
+            o.l[i] = (o.l[i].to_f64() + v * near).to_f32()
+            o.r[i] = (o.r[i].to_f64() + v * (1.38 - near)).to_f32()
+        }
+        g *= 0.5
+    }
+    o
+}
+
+/// One short dark echo, close behind him: thicker, without a ring.
+priv fn slapped(y: Stereo) -> Stereo {
+    let x = filter_one(middle(y), butter(.Low, 2, 3400.0, 0.0))
+    let o = Stereo { l: Vec.with_capacity(x.len()), r: Vec.with_capacity(x.len()) }
+    for i in 0..x.len() {
+        o.l.push(read_at(x, i.to_f64() - 0.094 * RATE).to_f32())
+        o.r.push(read_at(x, i.to_f64() - 0.107 * RATE).to_f32())
+    }
+    o
+}
+
+/// Two copies a hair too high and too low, left and right: the voice fills the width, its middle stays free.
+priv fn spread_out(y: Stereo) -> Stereo {
+    let x = middle(y)
+    let o = Stereo { l: Vec.with_capacity(x.len()), r: Vec.with_capacity(x.len()) }
+    // Two readers take turns, one fading in while the other jumps back.
+    let lap = 0.02 * RATE
+    let cents = 9.0
+    let slip = std.f64.pow(2.0, cents / 1200.0) - 1.0
+    for i in 0..x.len() {
+        let t = i.to_f64()
+        let l = 0.0
+        let r = 0.0
+        for k in 0..2u64 {
+            let turn = t * slip / lap + 0.5 * k.to_f64()
+            let u = turn - turn.floor()
+            let fade = (PI * u).sin() * (PI * u).sin()
+            l += fade * read_at(x, t - 0.011 * RATE - (1.0 - u) * lap)
+            r += fade * read_at(x, t - 0.017 * RATE - u * lap)
+        }
+        o.l.push(l.to_f32())
+        o.r.push(r.to_f32())
+    }
+    o
+}
+
+/// The first word after a pause, rung out backwards, so the sound rises towards it.
+priv fn swelling(y: Stereo, g: Guide, amount: Vec<f32>) -> Stereo {
+    let o = Stereo { l: Vec.filled(y.len(), 0.0f32), r: Vec.filled(y.len(), 0.0f32) }
+    for i in 0..g.all.len() {
+        let s = g.all[i]
+        let gap = s.a - (if i > 0 { g.all[i - 1].b } else { 0.0 })
+        let at = (s.a * RATE).to_u64()
+        if gap < 0.5 || at >= y.len() || amount[at] <= 0.0 { continue }
+        let word = samples_in(clamp(s.b - s.a, 0.15, 0.6))
+        let room = std.num.min(samples_in(least(gap - 0.05, 1.6)), at)
+        let back = Stereo { l: [], r: [] }
+        for k in 0..word + room {
+            let from = at + word - 1 - std.num.min(k, word - 1)
+            let v = if k < word && from < y.len() { (y.l[from].to_f64() + y.r[from].to_f64()) / 2.0 } else { 0.0 }
+            back.l.push(v.to_f32())
+            back.r.push(v.to_f32())
+        }
+        let ring = rung(back, metal_plate(1.1 * least(1.0, room.to_f64() / RATE)))
+        for k in 0..room {
+            let m = word + room - 1 - k
+            let to = at - room + k
+            let rise = k.to_f64() / room.to_f64()
+            let v = amount[at].to_f64() * rise * least(1.0, (room - k).to_f64() / 960.0)
+            o.l[to] = (o.l[to].to_f64() + ring.l[m].to_f64() * v).to_f32()
+            o.r[to] = (o.r[to].to_f64() + ring.r[m].to_f64() * v).to_f32()
+        }
+    }
+    o
+}

@@ -105,31 +105,35 @@ priv fn stretches(words: Vec<Heard>, lines: Vec<(u64, u64)>, has: Vec<bool>) -> 
     o
 }
 
-priv fn effects_text(words: Vec<Heard>, worn: Vec<Worn>) -> str {
-    let lines = lines_of(words)
-    let falls: Vec<f64> = []
+/// Which lines are wide, which sound as if through a telephone, and after which something rings on.
+priv struct Wears { wide: Vec<bool>, thin: Vec<bool>, wet: Vec<bool> }
+
+priv fn wears_of(worn: Vec<Worn>) -> Wears {
     let highs: Vec<f64> = []
     let lows: Vec<f64> = []
     for w in worn {
-        if w.fall < 99.0 { falls.push(w.fall) }
         highs.push(w.high)
         lows.push(w.low)
     }
-    let o = ""
-    let wide: Vec<bool> = []
-    let thin: Vec<bool> = []
-    let wet: Vec<bool> = []
+    let o = Wears { wide: [], thin: [], wet: [] }
     for w in worn {
-        wide.push(w.wide > -9.0)
-        thin.push(w.low < least(median(lows) - 9.0, -14.0) && w.high < least(median(highs) - 6.0, -16.0))
-        wet.push(w.fall < 13.0)
+        o.wide.push(w.wide > -9.0)
+        o.thin.push(w.low < least(median(lows) - 9.0, -14.0) && w.high < least(median(highs) - 6.0, -16.0))
+        o.wet.push(w.fall < 13.0)
     }
-    let a = stretches(words, lines, wide)
-    if a.len() > 0 { o.push("Doubled or spread left and right (`wide` in record.txt does this):\n$a") }
-    let b = stretches(words, lines, thin)
-    if b.len() > 0 { o.push("As if through a telephone, lows and highs cut away (he has no such effect yet):\n$b") }
-    let c = stretches(words, lines, wet)
-    if c.len() > 0 { o.push("Echo or reverb rings on after the words (`echo`, `plate` or `hall` in record.txt):\n$c") }
+    o
+}
+
+priv fn effects_text(words: Vec<Heard>, worn: Vec<Worn>) -> str {
+    let lines = lines_of(words)
+    let on = wears_of(worn)
+    let o = ""
+    let a = stretches(words, lines, on.wide)
+    if a.len() > 0 { o.push("Doubled or spread left and right (`wide` or `spread` in record.txt):\n$a") }
+    let b = stretches(words, lines, on.thin)
+    if b.len() > 0 { o.push("As if through a telephone, lows and highs cut away (`phone` in record.txt):\n$b") }
+    let c = stretches(words, lines, on.wet)
+    if c.len() > 0 { o.push("Echo or reverb rings on after the words (`echo`, `throw`, `plate` or `hall` in record.txt):\n$c") }
     o
 }
 
@@ -165,8 +169,8 @@ priv const UNSURE: f64 = 0.25
 priv const APART: f64 = 0.03
 
 /// How his finished record is mixed until someone decides otherwise: big verses wider and with a third.
-priv fn record_text(bpm: f64, power: Vec<f64>) -> str {
-    let o = "% How the record is mixed: levels in dB over the music, the rest as shares.\nbpm ${fixed(bpm, 2)}\nall match 0.12 warm -2 hp 165 air -4 gain 0.6\neach over 7.6 plate 0.08 echo 0.05 body 0.5\n"
-    for v in 1..power.len() { if power[v] > 0.62 { o.push("verse $v over 8.6 wide 0.42 third 0.2 plate 0.1 echo 0.08 body -1.5\n") } }
+priv fn record_text(bpm: f64, scenes: Vec<Scene>) -> str {
+    let o = "% How the record is mixed: levels in dB over the music, the rest as shares.\nbpm ${fixed(bpm, 2)}\nall match 0.12 warm -2 hp 165 air -4 gain 0.6\neach over 7.6 body 0.5\n"
+    for s in scenes { if s.size > 0.62 && s.pace < 5.6 { o.push("verse ${s.v.n} over 8.6 wide 0.42 third 0.2 body -1.5\n") } }
     o
 }

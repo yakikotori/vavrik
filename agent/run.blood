@@ -2,7 +2,7 @@ namespace vavrik
 
 // The agent's commands. Each prints what matters and returns 0 done, 1 refused or problems, 2 wrong usage.
 
-priv const AGENT: str = "|guide|show|do|undo|hear|check|song|record|new|read|set|measure|band|"
+priv const AGENT: str = "|guide|show|do|undo|hear|check|song|record|effects|moments|new|read|set|measure|band|"
 
 priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(s) catch { _ => {} } }
 
@@ -31,7 +31,7 @@ priv fn opened(dir: str) -> Desk needs { std.sys.Fs } fails { Unreadable } {
 priv fn carry_out(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Unreadable, std.sys.IoError, std.Malformed } {
     let n = a.len()
     match a[0] {
-        "guide" => say(if n == 2 && a[1] == "band" { BAND_GUIDE } else { GUIDE })
+        "guide" => say(if n == 2 && a[1] == "band" { BAND_GUIDE } else if n == 2 && a[1] == "effects" { EFFECTS_GUIDE } else { GUIDE })
         "band" => {
             if n != 2 && !(n == 3 && a[2] == "apart") { return wrong_usage("band SONG [apart]") }
             let _ = opened(a[1])?
@@ -121,11 +121,21 @@ priv fn carry_out(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.
             new_song(a[1], if n == 3 { a[2] } else { "" })?
             say("made ${a[1]}, empty. Next: vavrik do ${a[1]} \"note 1 A2 0.4 la\"\n")
         }
+        "effects" => {
+            let write = n > 2 && a[n - 1] == "write"
+            let m = if write { n - 1 } else { n }
+            if m < 2 || m > 3 { return wrong_usage("effects SONG [SINGER.wav] [write]") }
+            say(choose_effects(a[1], if m == 3 { a[2] } else { "" }, write)?)
+        }
+        "moments" => {
+            if n != 4 { return wrong_usage("moments SONG SINGER.wav OUTDIR") }
+            say(moments_of(a[1], a[2], a[3])?)
+        }
         "read" => {
             if n != 5 { return wrong_usage("read SONG SINGER.wav MUSIC.wav LYRICS.txt") }
             say(read_song(a[1], a[2], a[3], a[4])?)
         }
-        _ => return wrong_usage("guide | show | do | undo | hear | check | song | record | new | read | set | measure | band")
+        _ => return wrong_usage("guide | show | do | undo | hear | check | song | record | effects | moments | new | read | set | measure | band")
     }
     0
 }

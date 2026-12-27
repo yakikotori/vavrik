@@ -121,7 +121,7 @@ priv fn sing_plan(plan: Plan, voice: Voice) -> Vec<f64> {
             flute_a.retune(whistling)
             flute_b.retune(whistling)
         }
-        let (e, o) = cords.run(fr.hz, fr.rd, fr.croak * croak, jitter)
+        let (e, o) = cords.run(fr.hz, fr.rd, fr.croak * croak, jitter * (1.0 - fr.machine), fr.machine)
         open.push(o)
         let hiss = rng.next() * 2.2
         let blown = lerp(hiss, warm_b.run(warm_a.run(hiss)), voice.flesh)

@@ -98,7 +98,9 @@ priv fn note_number(s: str) -> Option<i64> {
 priv struct Session {
     score: str, curve: Vec<Point>, mix: Mix, keys: Vec<Point>,
     /// The notes as he phrases them himself, when no measured pitch leads him.
-    phrased: Vec<Note>
+    phrased: Vec<Note>,
+    /// Where he is nailed to the notes, and where the octave below shows.
+    nailed: Vec<Point>, doubled: Vec<Point>
 }
 
 priv fn sing_part(s: Session, part: Part) -> Vec<Pair> fails { Unreadable } {
@@ -112,6 +114,8 @@ priv fn sing_part(s: Session, part: Part) -> Vec<Pair> fails { Unreadable } {
     let (score, curve) = retaken(s.score, s.curve, d) { h, t => if part == Part.Third { third_from(h, t + s.mix.offset, s.keys) } else if part == Part.Low { if h >= 52 { -12 } else { 0 } } else { 0 } }?
     let song = parse_score(score)?
     song.curve = curve
+    song.nailed = s.nailed.clone()
+    song.doubled = s.doubled.clone()
     for i in 0..s.phrased.len() {
         song.notes[i].loud = s.phrased[i].loud * d.softer
         song.notes[i].push = s.phrased[i].push
@@ -152,13 +156,14 @@ priv fn make_record(dir: str, tell_me: |str| -> ()) -> str needs { std.sys.Fs, s
     let in_key = std.sys.Fs.exists("$dir/harmony.txt")?
     if !in_key && wishes.wants("third") { fail Unreadable { why: "record.txt asks for a third, but there is no harmony.txt. Write the song's key there, such as `0 9` for A major from second 0; 0 is C and 11 is B." } }
     let keys = if in_key { parse_keys(std.sys.Fs.read_text("$dir/harmony.txt")?)? } else { parse_keys("")? }
+    let cuts: Vec<Cut> = if std.sys.Fs.exists("$dir/cuts.txt")? { parse_cuts(std.sys.Fs.read_text("$dir/cuts.txt")?)? } else { [] }
     let song = load_song(dir, "lead")?
     let phrased: Vec<Note> = []
     if song.curve.is_empty() {
         phrase(mut song, voice_of(Track { name: "lead", voice: "m", pan: 0.0, gain: 1.0, late: 0.0 }, mix)?)
         phrased = song.notes.clone()
     }
-    let s = Session { score: std.sys.Fs.read_text("$dir/lead.txt")?, curve: song.curve.clone(), mix: mix.clone(), keys, phrased }
+    let s = Session { score: std.sys.Fs.read_text("$dir/lead.txt")?, curve: song.curve.clone(), mix: mix.clone(), keys, phrased, nailed: asked_line(guide, wishes, "tuned", mix.offset, song.end), doubled: asked_line(guide, wishes, "machine", mix.offset, song.end) }
     let back = wav_read(std.sys.Fs.read("$dir/${mix.backing}")?)?
     tell_me("Singing the parts")
     let extra = sing_extra(dir, mix)?
@@ -179,7 +184,7 @@ priv fn make_record(dir: str, tell_me: |str| -> ()) -> str needs { std.sys.Fs, s
         sung_parts.push(x.clone())
     }
     tell_me("Mixing")
-    let stems = Stems { lead: sung_parts[0].clone(), left: sung_parts[1].clone(), right: sung_parts[2].clone(), third: sung_parts[3].clone(), low: sung_parts[4].clone(), extra }
+    let stems = Stems { lead: sung_parts[0].clone(), left: sung_parts[1].clone(), right: sung_parts[2].clone(), third: sung_parts[3].clone(), low: sung_parts[4].clone(), extra, steps: steps_in(song), cuts }
     sung_parts.clear()
     let r = produce(stems, back, s.curve, guide, wishes)
     let to = "$dir/record"

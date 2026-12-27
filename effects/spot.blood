@@ -1,0 +1,250 @@
+namespace vavrik
+
+// Finds what was done to a singer's voice: the whole track, half a second at a time, against how that voice usually is.
+
+/// What a voice was made into.
+@derive(Copy, Eq)
+pub enum Trick { Wide, Thin, Machine, Nailed, Chopped }
+
+/// Where one of them was found, seconds.
+@derive(Copy)
+pub struct Found { a: f64, z: f64, trick: Trick }
+
+/// Half a second of the voice, dB. `sub` is how strong an octave below the sung note is; `still` the share of
+/// time in which held notes do not move at all; `bites` how often the sound is cut off and back within the half second.
+@derive(Copy)
+priv struct Glimpse { level: f64, wide: f64, low: f64, high: f64, sub: f64, still: f64, bites: u64 }
+
+priv const EVERY: f64 = 0.25
+priv const LOOK: f64 = 0.5
+
+priv fn glimpses(mid: Vec<f64>, side: Vec<f64>, line: Vec<f64>) -> Vec<Glimpse> needs { std.tasks.Tasks } {
+    let f = Fft.new(4096)
+    let size = (LOOK * EAR).to_u64()
+    let ids: Vec<u64> = []
+    let k: u64 = 0
+    while (k.to_f64() * EVERY * EAR).to_u64() + size <= mid.len() {
+        ids.push(k)
+        k += 1
+    }
+    std.tasks.par_map(ids) { k =>
+        let from = (k.to_f64() * EVERY * EAR).to_u64()
+        let re: Vec<f64> = Vec.filled(4096, 0.0)
+        let im: Vec<f64> = Vec.filled(4096, 0.0)
+        let bands: [f64; 3] = [0.0, 0.0, 0.0]
+        let whole = 0.0
+        let half = 0.0
+        for part in 0..4u64 {
+            let at = from + part * 1300
+            for i in 0..4096u64 {
+                re[i] = if at + i < mid.len() { mid[at + i] * (0.5 - 0.5 * (2.0 * PI * i.to_f64() / 4096.0).cos()) } else { 0.0 }
+                im[i] = 0.0
+            }
+            f.run(mut re, mut im)
+            for i in 20..2000u64 {
+                let hz = i.to_f64() * EAR / 4096.0
+                let p = re[i] * re[i] + im[i] * im[i]
+                if hz < 330.0 { bands[0] += p } else if hz > 600.0 && hz < 2800.0 { bands[1] += p } else if hz > 4500.0 { bands[2] += p }
+            }
+            let now = std.num.min(((at + 2048).to_f64() / EAR * TUNE_RATE).to_u64(), line.len() - 1)
+            if line[now] > 0.0 {
+                let hz = 440.0 * std.f64.pow(2.0, (line[now] - 69.0) / 12.0)
+                for h in 1..5u64 {
+                    whole += loudest_near(re, im, hz * h.to_f64())
+                    half += loudest_near(re, im, hz * (h.to_f64() - 0.5))
+                }
+            }
+        }
+        let db = [0.0f64, 0.0, 0.0]
+        for i in 0..3u64 { db[i] = 10.0 * (bands[i] + 0.0000000001).log10() }
+        let a = k.to_f64() * EVERY
+        // Every 5 ms: is there a voice, and does it break off in between?
+        let peak = -200.0
+        let steps: Vec<f64> = []
+        for i in 0..100u64 {
+            steps.push(power_in(mid, a + i.to_f64() * 0.005, a + i.to_f64() * 0.005 + 0.01))
+            peak = most(peak, steps[i])
+        }
+        let bites: u64 = 0
+        let shut = false
+        for v in steps {
+            if !shut && v < peak - 26.0 {
+                shut = true
+                bites += 1
+            } else if shut && v > peak - 12.0 { shut = false }
+        }
+        let held: u64 = 0
+        let calm: u64 = 0
+        let first = (a * TUNE_RATE).to_u64()
+        for i in first + 6..std.num.min(first + 50, line.len() - 6) {
+            if line[i] <= 0.0 || line[i - 6] <= 0.0 || line[i + 6] <= 0.0 || (line[i + 6] - line[i - 6]).abs() > 0.9 { continue }
+            held += 1
+            if line[i - 6] == line[i] && line[i + 6] == line[i] { calm += 1 }
+        }
+        Glimpse {
+            level: power_in(mid, a, a + LOOK), wide: power_in(side, a, a + LOOK) - power_in(mid, a, a + LOOK), low: db[0] - db[1], high: db[2] - db[1],
+            sub: if whole > 0.0 { 10.0 * (half / whole + 0.000001).log10() } else { -60.0 }, still: if held > 12 { calm.to_f64() / held.to_f64() } else { 0.0 }, bites
+        }
+    }
+}
+
+priv fn loudest_near(re: Vec<f64>, im: Vec<f64>, hz: f64) -> f64 {
+    let c = (hz * 4096.0 / EAR).round().to_u64()
+    let top = 0.0
+    for i in c - 1..c + 2 { if i < 2048 { top = most(top, re[i] * re[i] + im[i] * im[i]) } }
+    top
+}
+
+priv fn spotted(g: Vec<Glimpse>) -> Vec<Found> {
+    let loud: Vec<f64> = []
+    for x in g { if x.level > -55.0 { loud.push(x.level) } }
+    if loud.len() < 8 { return [] }
+    let usual_level = median(loud)
+    let lows: Vec<f64> = []
+    let highs: Vec<f64> = []
+    let subs: Vec<f64> = []
+    let stills: Vec<f64> = []
+    for x in g { if x.level > usual_level - 14.0 {
+        lows.push(x.low)
+        highs.push(x.high)
+        if x.wide < -12.0 { subs.push(x.sub) }
+        stills.push(x.still)
+    } }
+    let low = median(lows)
+    let high = median(highs)
+    let sub = if subs.len() > 8 { median(subs) } else { 0.0 }
+    let still = median(stills)
+    let o: Vec<Found> = []
+    let all: [Trick; 5] = [.Wide, .Thin, .Machine, .Nailed, .Chopped]
+    for t in all {
+        let has: Vec<bool> = []
+        for x in g {
+            let there = x.level > usual_level - 14.0
+            has.push(there && match t {
+                .Wide => x.wide > -9.0
+                .Thin => x.low < low - 9.0 && x.high < high - 7.0
+                // Doubles left and right blur the overtones, so an octave below is only believed in a narrow voice.
+                .Machine => x.wide < -8.0 && x.sub > most(sub + 9.0, -20.0)
+                .Nailed => x.still > 0.93 && still < 0.75
+                .Chopped => x.bites >= 3
+            })
+        }
+        let least_long = match t { .Wide => 1.5, .Thin => 0.7, .Machine => 1.0, .Nailed => 2.0, .Chopped => 1.5 }
+        let k: u64 = 0
+        while k < has.len() {
+            if !has[k] {
+                k += 1
+                continue
+            }
+            let j = k
+            let most_gap: u64 = if t == Trick.Wide { 4 } else { 2 }
+            let look = k + 1
+            while look < has.len() && look - j <= most_gap {
+                if has[look] { j = look }
+                look += 1
+            }
+            // A glimpse reaches half a second; its middle is what it speaks for.
+            let a = k.to_f64() * EVERY + 0.125
+            let z = j.to_f64() * EVERY + LOOK - 0.125
+            if z - a >= least_long { o.push(Found { a, z, trick: t }) }
+            k = j + 1
+        }
+    }
+    o.sort_by { (a, b) -> Ordering => if a.a < b.a { .Less } else if a.a > b.a { .Greater } else { .Equal } }
+    o
+}
+
+/// What it sounds like, and what does the same to him.
+priv fn told(t: Trick) -> (str, str) {
+    match t {
+        .Wide => ("doubled or spread left and right", "wide 0.45")
+        .Thin => ("lows and highs cut away, like a telephone or a voice from the next room", "phone 1")
+        .Machine => ("an octave below shows through: a second voice down there, or a machine", "low 0.3` or `machine 0.8")
+        .Nailed => ("pitch nailed to the notes, no slides", "tuned 1")
+        .Chopped => ("cut into short pieces in rhythm", "chop 1")
+    }
+}
+
+/// Only while he sings, and shortly after. What turns up again and again is how the song is sung, not an effect.
+priv fn worth_telling(all: Vec<Found>, g: Guide) -> (Vec<Found>, str) {
+    let from = g.all[0].a - 1.0
+    let to = g.all[g.all.len() - 1].b + 8.0
+    let sung = 0.0
+    for s in g.all { sung += s.b - s.a }
+    let o: Vec<Found> = []
+    let often = ""
+    let tricks: [Trick; 5] = [.Wide, .Thin, .Machine, .Nailed, .Chopped]
+    for t in tricks {
+        let long = 0.0
+        for f in all { if f.trick == t && f.a >= from && f.z <= to { long += f.z - f.a } }
+        if t != Trick.Wide && long > 0.12 * sung {
+            let (what, _) = told(t)
+            often.push("  Again and again, so it is probably harmonies or the way of singing: $what\n")
+            continue
+        }
+        for f in all { if f.trick == t && f.a >= from && f.z <= to { o.push(f) } }
+    }
+    o.sort_by { (a, b) -> Ordering => if a.a < b.a { .Less } else if a.a > b.a { .Greater } else { .Equal } }
+    (o, often)
+}
+
+priv fn spotted_text(all: Vec<Found>) -> str {
+    let o = ""
+    for f in all {
+        let (what, how) = told(f.trick)
+        o.push("  ${clock(f.a)}-${clock(f.z)}  $what: `part ${fixed(f.a, 2)}-${fixed(f.z, 2)} $how`\n")
+    }
+    o
+}
+
+/// What was done to a singer in this song, and the track itself.
+priv fn listened(guide: Guide, singer: str) -> (Vec<Found>, str, Stereo, Vec<f64>, Vec<f64>) needs { std.sys.Fs, std.tasks.Tasks } fails { Unreadable, std.sys.IoError } {
+    let x = sound_in(singer)?
+    if x.len() < 96000 { fail Unreadable { why: "$singer is shorter than two seconds" } }
+    let y = split_pairs(x, x.len())
+    let sides = Vec.with_capacity<f32>(y.len())
+    for i in 0..y.len() { sides.push((y.l[i] - y.r[i]) / 2.0) }
+    let mid = thirded(middle(y))
+    let side = thirded(sides)
+    let (found, often) = worth_telling(spotted(glimpses(mid, side, pitch_line(pitches_of(mid, side)))), guide)
+    (found, often, y, mid, side)
+}
+
+/// `vavrik moments`: every moment where something was done to the singer, first the singer and then him, equally loud, in one file.
+priv fn moments_of(dir: str, singer: str, out: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Unreadable, std.sys.IoError, std.Malformed } {
+    for name in ["guide.txt", "record/voice.wav"] { if !std.sys.Fs.exists("$dir/$name")? { fail Unreadable { why: "$dir has no $name yet; `vavrik measure` and `vavrik record` write them" } } }
+    let guide = parse_guide(std.sys.Fs.read_text("$dir/guide.txt")?)?
+    let (found, _, y, _, _) = listened(guide, singer)?
+    if found.is_empty() { return "nothing special was done to this singer's voice, so there is nothing to compare\n" }
+    let x = sound_in("$dir/record/voice.wav")?
+    let him = split_pairs(x, x.len())
+    let o: Vec<Pair> = []
+    let list = ""
+    for f in found {
+        let a = most(f.a - 0.8, 0.0)
+        let z = least(f.z + 0.8, a + 9.0)
+        list.push("${clock(o.len().to_f64() / RATE)}  the singer, then ${clock(o.len().to_f64() / RATE + z - a + 0.4)} him: ${clock(f.a)}-${clock(f.z)} of the song, ${told(f.trick).0}\n")
+        for turn in 0..2u64 {
+            let who: view Stereo = if turn == 0 { y } else { him }
+            let from = (a * RATE).to_u64()
+            let n = samples_in(z - a)
+            let sum = 0.0
+            let peak = 0.0
+            for i in from..std.num.min(from + n, who.len()) {
+                sum += who.l[i].to_f64() * who.l[i].to_f64() + who.r[i].to_f64() * who.r[i].to_f64()
+                peak = most(peak, most(who.l[i].abs().to_f64(), who.r[i].abs().to_f64()))
+            }
+            let g = least(0.1 / most((sum / (2 * n).to_f64()).sqrt(), 0.00001), 0.9 / most(peak, 0.00001))
+            for i in 0..n {
+                let k = g * clamp(least(i.to_f64(), (n - i).to_f64()) / 2400.0, 0.0, 1.0)
+                o.push(if from + i < who.len() { Pair { l: who.l[from + i].to_f64() * k, r: who.r[from + i].to_f64() * k } } else { Pair {} })
+            }
+            for _ in 0..samples_in(0.4) { o.push(Pair {}) }
+        }
+        for _ in 0..samples_in(0.5) { o.push(Pair {}) }
+    }
+    std.sys.Fs.make_dir_all(out)?
+    std.sys.Fs.write("$out/moments.wav", wav_bytes(o))?
+    std.sys.Fs.write_atomic("$out/moments.txt", list)?
+    "$list$out/moments.wav holds them; only a person can say which of them matter\n"
+}

@@ -52,6 +52,10 @@ pub struct Song {
     end: f64,
     /// Measured pitch to follow. Empty means he phrases it himself.
     curve: Vec<Point>,
+    /// How far his pitch is nailed to the notes, and how strongly a second tone an octave below shows, moment by moment.
+    /// Both only where a song asks for a machine; empty is his own voice.
+    nailed: Vec<Point> = [],
+    doubled: Vec<Point> = [],
     /// Where the second half of a beat falls: 0.5 is straight.
     swing: f64,
     knocks: Vec<Knock>,

@@ -1,0 +1,164 @@
+namespace vavrik
+
+// The spaces he can sing in. Sound runs round sixteen loops of different lengths that feed each other, so echoes
+// pile up into a smooth ring. The loops drift by about a cent, which keeps the ring from sounding like metal.
+
+/// One space.
+pub struct Space {
+    /// Until the ring has died by 60 dB, and how much sooner its highs do, 0 to 1.
+    seconds: f64, highs: f64,
+    /// Seconds before anything comes back.
+    wait: f64,
+    /// The shortest and the longest loop, seconds.
+    short: f64, long: f64,
+    /// How loud the first separate reflections are beside the ring, and over how many seconds they arrive.
+    near: f64, spread: f64
+}
+
+/// A small room: he stands somewhere, and nothing rings on.
+priv fn small_room() -> Space { Space { seconds: 0.45, highs: 0.6, wait: 0.004, short: 0.0117, long: 0.0371, near: 0.9, spread: 0.034 } }
+
+/// A metal plate, the usual ring on a singer: dense at once, bright, no walls.
+priv fn metal_plate(seconds: f64) -> Space { Space { seconds, highs: 0.5, wait: 0.024, short: 0.0171, long: 0.0673, near: 0.0, spread: 0.01 } }
+
+/// A large hall: walls first, then a long dark ring.
+priv fn large_hall(seconds: f64) -> Space { Space { seconds, highs: 0.36, wait: 0.034, short: 0.0297, long: 0.0893, near: 0.35, spread: 0.085 } }
+
+/// What goes into a space or an echo: no rumble, and no `s` that would hiss on for a second.
+priv fn sent(y: Stereo) -> Stereo { filtered(filtered(calmed(y, 4500.0, 12000.0, 55.0, 0.9), .High, 2, 260.0, 0.0), .Low, 2, 7500.0, 0.0) }
+
+/// Only what comes back, as loud as what went in when that is steady noise.
+priv fn rung(y: Stereo, s: Space) -> Stereo {
+    let n = ((s.seconds * 1.3 + s.wait + 0.1) * RATE).to_u64()
+    let click = Stereo { l: Vec.filled(n, 0.0f32), r: Vec.filled(n, 0.0f32) }
+    click.l[0] = 1.0f32
+    click.r[0] = 1.0f32
+    let heard = looped(click, s)
+    let sum = 0.0
+    for i in 0..n { sum += heard.l[i].to_f64() * heard.l[i].to_f64() + heard.r[i].to_f64() * heard.r[i].to_f64() }
+    let g = 1.0 / most(sum / 2.0, 0.000000000001).sqrt()
+    each_way(looped(y, s)) { _i, v => v * g }
+}
+
+/// Smears a sound in time without changing its tone.
+priv fn smeared(mut x: Vec<f64>, delay: u64, k: f64) {
+    let ring: Vec<f64> = Vec.filled(delay, 0.0)
+    let at: u64 = 0
+    for i in 0..x.len() {
+        let old = ring[at]
+        let v = x[i] - k * old
+        ring[at] = v
+        x[i] = old + k * v
+        at += 1
+        if at == delay { at = 0 }
+    }
+}
+
+priv const LOOPS: u64 = 16
+/// Room for the longest loop, a power of two.
+priv const LAP: u64 = 8192
+/// Seconds of silence are skipped once the ring is this quiet.
+priv const GONE: f64 = 0.0000001
+
+priv fn looped(y: Stereo, s: Space) -> Stereo {
+    let n = y.len()
+    let l = widen(y.l)
+    let r = widen(y.r)
+    let first = Stereo { l: Vec.filled(n, 0.0f32), r: Vec.filled(n, 0.0f32) }
+    if s.near > 0.0 {
+        let dice = Rng.new(77)
+        for k in 0..14u64 {
+            let t = s.spread * (k.to_f64() + 0.5 + 0.45 * dice.next()) / 14.0
+            let late = ((s.wait + t) * RATE).to_u64()
+            let g = s.near * 0.42 * (-1.6 * t / s.spread).exp() * (if k % 3 == 2 { -1.0 } else { 1.0 })
+            let side = 0.5 + 0.42 * (if k % 2 == 0 { 1.0 } else { -1.0 })
+            for i in late..n {
+                let v = g * (l[i - late] + r[i - late]) * 0.5
+                first.l[i] = (first.l[i].to_f64() + v * side).to_f32()
+                first.r[i] = (first.r[i].to_f64() + v * (1.0 - side)).to_f32()
+            }
+        }
+    }
+    for (a, b, k) in [(229u64, 263u64, 0.72f64), (173u64, 151u64, 0.72f64), (613u64, 577u64, 0.6f64), (449u64, 487u64, 0.6f64)] {
+        smeared(mut l, a, k)
+        smeared(mut r, b, k)
+    }
+    let size: Vec<u64> = []
+    let mid: Vec<f64> = []
+    let dull: Vec<f64> = []
+    for k in 0..LOOPS {
+        // Lengths spread evenly by ratio, each moved off the pattern so no two share a beat.
+        let odd = ((k * 7 + 3) % 16).to_f64() / 16.0 - 0.5
+        let t = s.short * std.f64.pow(s.long / s.short, (k.to_f64() + 0.6 * odd) / 15.0)
+        let d = std.num.max((t * RATE).to_u64() | 1, 61)
+        size.push(d)
+        let low = std.f64.pow(10.0, -3.0 * d.to_f64() / RATE / s.seconds)
+        let high = std.f64.pow(10.0, -3.0 * d.to_f64() / RATE / (s.seconds * s.highs))
+        // A one-step filter that keeps `low` of the lows and `high` of what lies at 6 kHz.
+        let q = (high / low) * (high / low)
+        let c = (2.0 * PI * 6000.0 / RATE).cos()
+        let b = (1.0 - q * c) / (1.0 - q)
+        let p = if q > 0.9999 { 0.0 } else { b - most(b * b - 1.0, 0.0).sqrt() }
+        dull.push(p)
+        mid.push(low * (1.0 - p))
+    }
+    let lines: Vec<f64> = Vec.filled(LOOPS * LAP, 0.0)
+    let kept: [f64; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let v: [f64; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let sway: [f64; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let late = (s.wait * RATE).to_u64()
+    let quiet: u64 = LAP
+    for i in 0..n {
+        let from = if i >= late { i - late } else { n }
+        let a = if from < n { l[from] } else { 0.0 }
+        let b = if from < n { r[from] } else { 0.0 }
+        if a.abs() + b.abs() < GONE && quiet >= LAP { continue }
+        if i % 32 == 0 { for k in 0..LOOPS { sway[k] = 5.0 + 4.5 * (2.0 * PI * (0.31 + 0.047 * k.to_f64()) * i.to_f64() / RATE + k.to_f64()).sin() } }
+        let loud = 0.0
+        for k in 0..LOOPS {
+            let whole = sway[k].to_u64()
+            let f = sway[k] - whole.to_f64()
+            let at = k * LAP
+            let j = i + 4 * LAP - size[k] - whole
+            let x0 = lines[at + (j + 1) % LAP]
+            let x1 = lines[at + j % LAP]
+            let x2 = lines[at + (j - 1) % LAP]
+            let x3 = lines[at + (j - 2) % LAP]
+            // Between two samples, along a smooth curve through four.
+            let c1 = 0.5 * (x2 - x0)
+            let c2 = x0 - 2.5 * x1 + 2.0 * x2 - 0.5 * x3
+            let c3 = 0.5 * (x3 - x0) + 1.5 * (x1 - x2)
+            let x = ((c3 * f + c2) * f + c1) * f + x1
+            kept[k] = mid[k] * x + dull[k] * kept[k]
+            v[k] = kept[k]
+            loud += v[k].abs()
+        }
+        quiet = if loud + a.abs() + b.abs() < GONE { quiet + 1 } else { 0 }
+        let left = 0.0
+        let right = 0.0
+        for k in 0..8u64 {
+            let g = if k % 4 < 2 { 1.0 } else { -1.0 }
+            left += g * v[2 * k]
+            right += g * v[2 * k + 1]
+        }
+        // Every loop feeds every other one, half of them turned over.
+        let step: u64 = 1
+        while step < LOOPS {
+            let k: u64 = 0
+            while k < LOOPS {
+                for m in k..k + step {
+                    let p = v[m]
+                    let q = v[m + step]
+                    v[m] = p + q
+                    v[m + step] = p - q
+                }
+                k += 2 * step
+            }
+            step *= 2
+        }
+        for k in 0..LOOPS { lines[k * LAP + i % LAP] = v[k] * 0.25 + (if k % 2 == 0 { a } else { b }) * 0.35 }
+        first.l[i] = (first.l[i].to_f64() + left * 0.35).to_f32()
+        first.r[i] = (first.r[i].to_f64() + right * 0.35).to_f32()
+    }
+    first
+}
