@@ -9,7 +9,8 @@ priv fn set_mix(mix: str, w: Vec<str>) -> str fails { Unreadable } {
     let key = if gone && w.len() > 1 { w[1].clone() } else { w[0].clone() }
     if !gone && !voice && !(among("|offset|length|gentle|clear|studio|round|life|flesh|flow|throat|", key) && w.len() == 2) { fail typo("cannot set `${joined_words(w, 0, w.len())}`; `vavrik guide` lists what can be set") }
     if gone && !among("|level|length|gentle|clear|track|", key) { fail typo("cannot remove `$key`") }
-    if gone && key == "track" && w.len() != 3 { fail typo("remove which track?") }
+    if gone && key == "track" && w.len() != 3 { fail typo("remove which track? Write `remove track NAME`") }
+    if gone && key != "track" && w.len() != 2 { fail typo("write `remove $key` and nothing after it") }
     let o = ""
     let hit = false
     for l in mix.lines() {
@@ -35,16 +36,24 @@ priv fn set_mix(mix: str, w: Vec<str>) -> str fails { Unreadable } {
     o
 }
 
-/// Puts other music behind him. The old file stays.
-priv fn set_music(dir: str, mix: str, from: str) -> str needs { std.sys.Fs } fails { Unreadable, std.sys.IoError } {
-    let _ = wav_read(std.sys.Fs.read(from)?)?
+/// The music a wish names: its file, and the name it has or gets in the song folder. A file already there is
+/// used as it is, so that playing the band again is heard; `song` writes over mix.wav and voice.wav, so those are copied.
+priv fn find_music(dir: str, wish: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let inside = !wish.contains("/") && !wish.contains("\\") && !wish.contains(":") && std.sys.Fs.exists("$dir/$wish")?
+    let from = if inside { "$dir/$wish" } else { wish.clone() }
+    // A name in mix.txt is one word.
+    if inside && words_of(wish) == [wish.clone()] && !among("|mix.wav|voice.wav|", std.text.lower(wish)) { return (from, wish.clone()) }
     let name = "backing.wav"
     let k: u64 = 1
     while std.sys.Fs.exists("$dir/$name")? {
         k += 1
         name = "backing-$k.wav"
     }
-    let _ = std.sys.Fs.copy_file(from, "$dir/$name")?
+    (from, name)
+}
+
+/// Puts other music behind him.
+priv fn set_music(mix: str, name: str) -> str {
     let o = ""
     let hit = false
     for l in mix.lines() {
@@ -67,9 +76,20 @@ priv fn set_up(dir: str, wishes: Vec<str>) needs { std.sys.Fs, std.sys.Clock } f
         if w.is_empty() { continue }
         if w[0] == "backing" { music = l.trim()[7..l.trim().len()].trim().clone() } else { mix = set_mix(mix, w)? }
     }
-    if music.len() > 0 { mix = set_music(dir, mix, music)? }
+    let written: Vec<str> = ["mix.txt"]
+    let from = ""
+    if music.len() > 0 {
+        let (file, name) = find_music(dir, music)?
+        let _ = wav_read(std.sys.Fs.read(file)?)?
+        mix = set_music(mix, name)
+        if file != "$dir/$name" {
+            from = file
+            written.push(name)
+        }
+    }
     if mix == was { return }
-    keep_old(dir)?
+    keep_old(dir, new_backup(dir)?, written)?
+    if from.len() > 0 { let _ = std.sys.Fs.copy_file(from, "$dir/${written[1]}")? }
     std.sys.Fs.write_atomic("$dir/mix.txt", mix)?
 }
 

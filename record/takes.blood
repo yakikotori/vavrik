@@ -56,26 +56,31 @@ priv fn retaken(score: str, curve: Vec<Point>, d: Drift, move_by: |i64, f64| -> 
     let start = 0.0
     // What the score reader assumes when no tempo is given.
     let beat = 0.6
+    let key: i64 = 0
     for l in score.lines() {
         let w = words_of(l)
-        if w.len() == 2 && w[0] == "tempo" { beat = 60.0 / decimal(w[1])? }
+        if w.len() == 2 && w[0] == "tempo" { beat = 60.0 / number(w[1])? }
+        if w.len() == 2 && w[0] == "key" { key = decimal(w[1])?.round().to_i64() }
         let pitch: Option<i64> = if w.len() > 1 { note_number(w[0]) } else { Option.None }
         if w.len() < 2 || (pitch.is_none() && w[0] != "R") {
             out.push("$l\n")
             continue
         }
-        let end = from + decimal(w[1])? * beat
+        let end = from + number(w[1])? * beat
         let stop = most(end + clamp(bell(mut r) * d.ms / 1000.0, -0.02, 0.02), start + 0.03)
         w[1] = fixed((stop - start) / beat, 4)
         if pitch is .Some(h) {
-            let by = move_by(h, from + 0.35)
+            let by = move_by(h + key, from + 0.35)
             if by != 0 {
                 for i in 0..c.len() { if c[i].t - 0.35 >= from - 0.02 && c[i].t - 0.35 < end { c[i].v = curve[i].v + by.to_f64() } }
                 w[0] = pitch_name((h + by).to_f64())
             }
             for k in 2..w.len() { if d.softer < 1.0 && w[k].starts_with("loud=") { w[k] = "loud=${fixed(decimal(w[k][5..w[k].len()])? * d.softer, 2)}" } }
         }
-        out.push("${joined_words(w, 0, w.len())}\n")
+        // The comment holds the word as it is spelled, which tells where words begin.
+        let cut = l.find("%") ?? l.len()
+        let said = if cut < l.len() { " ${l[cut..l.len()]}" } else { "" }
+        out.push("${joined_words(w, 0, w.len())}$said\n")
         from = end
         start = stop
     }
@@ -86,19 +91,15 @@ priv fn retaken(score: str, curve: Vec<Point>, d: Drift, move_by: |i64, f64| -> 
 
 /// The MIDI number of a note name, if it is one.
 priv fn note_number(s: str) -> Option<i64> {
-    let cut: u64 = if s.len() > 1 && s.byte(1) == 0x23 { 2 } else { 1 }
-    if s.len() <= cut { return .None }
-    let name: view str = s[0..cut]
-    for i in 0..12u64 {
-        if NAMES[i] == name {
-            if some_number(s[cut..s.len()]) is .Some(o) { return .Some(i.to_i64() + 12 * o.to_i64() + 12) }
-        }
-    }
-    .None
+    try { return .Some(pitch(s)?.to_i64()) } catch { _ => return .None }
 }
 
 /// Everything about the song a take needs.
-priv struct Session { score: str, curve: Vec<Point>, mix: Mix, keys: Vec<Point> }
+priv struct Session {
+    score: str, curve: Vec<Point>, mix: Mix, keys: Vec<Point>,
+    /// The notes as he phrases them himself, when no measured pitch leads him.
+    phrased: Vec<Note>
+}
 
 priv fn sing_part(s: Session, part: Part) -> Vec<Pair> fails { Unreadable } {
     let d = match part {
@@ -111,6 +112,11 @@ priv fn sing_part(s: Session, part: Part) -> Vec<Pair> fails { Unreadable } {
     let (score, curve) = retaken(s.score, s.curve, d) { h, t => if part == Part.Third { third_from(h, t + s.mix.offset, s.keys) } else if part == Part.Low { if h >= 52 { -12 } else { 0 } } else { 0 } }?
     let song = parse_score(score)?
     song.curve = curve
+    for i in 0..s.phrased.len() {
+        song.notes[i].loud = s.phrased[i].loud * d.softer
+        song.notes[i].push = s.phrased[i].push
+        song.notes[i].len = least(song.notes[i].len, s.phrased[i].len)
+    }
     let m = s.mix.clone()
     m.studio = .Some(1.0)
     m.gentle = .None
@@ -143,8 +149,16 @@ priv fn make_record(dir: str, tell_me: |str| -> ()) -> str needs { std.sys.Fs, s
     if mix.backing.is_empty() { fail Unreadable { why: "A record needs a backing in mix.txt." } }
     let wishes = parse_wishes(std.sys.Fs.read_text("$dir/record.txt")?)?
     let guide = parse_guide(std.sys.Fs.read_text("$dir/guide.txt")?)?
-    let keys = if std.sys.Fs.exists("$dir/harmony.txt")? { parse_keys(std.sys.Fs.read_text("$dir/harmony.txt")?)? } else { parse_keys("")? }
-    let s = Session { score: std.sys.Fs.read_text("$dir/lead.txt")?, curve: read_curve(std.sys.Fs.read_text("$dir/lead.curve")?)?, mix: mix.clone(), keys }
+    let in_key = std.sys.Fs.exists("$dir/harmony.txt")?
+    if !in_key && wishes.wants("third") { fail Unreadable { why: "record.txt asks for a third, but there is no harmony.txt. Write the song's key there, such as `0 9` for A major from second 0; 0 is C and 11 is B." } }
+    let keys = if in_key { parse_keys(std.sys.Fs.read_text("$dir/harmony.txt")?)? } else { parse_keys("")? }
+    let song = load_song(dir, "lead")?
+    let phrased: Vec<Note> = []
+    if song.curve.is_empty() {
+        phrase(mut song, voice_of(Track { name: "lead", voice: "m", pan: 0.0, gain: 1.0, late: 0.0 }, mix)?)
+        phrased = song.notes.clone()
+    }
+    let s = Session { score: std.sys.Fs.read_text("$dir/lead.txt")?, curve: song.curve.clone(), mix: mix.clone(), keys, phrased }
     let back = wav_read(std.sys.Fs.read("$dir/${mix.backing}")?)?
     tell_me("Singing the parts")
     let extra = sing_extra(dir, mix)?

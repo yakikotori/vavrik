@@ -185,7 +185,8 @@ priv fn tap_of(s: Sound) -> Sound {
     Sound { name: "D", phone: p }
 }
 
-/// In sung English a `t` between two vowels is a tap of the tongue, not a stop: `little`, `bit of`.
+/// In sung English a `t` between two vowels is a tap of the tongue, not a stop: `little`, `bit of`. A stressed
+/// word keeps the stop it starts with, or `tip` becomes `dip`.
 priv fn tap_ts(mut song: Song) {
     for i in 1..song.notes.len() {
         if (song.notes[i - 1].at + song.notes[i - 1].len - song.notes[i].at).abs() > 0.02 { continue }
@@ -194,7 +195,7 @@ priv fn tap_ts(mut song: Song) {
         if before == 1 && after == 0 && song.notes[i].vowel.is_some() { song.notes[i - 1].coda = [tap_of(song.notes[i - 1].coda[0])] }
         if before == 0 && after == 1 {
             if song.notes[i].vowel is .Some(v) {
-                if among("|AX|IH|ER|", v.name) { song.notes[i].onset = [tap_of(song.notes[i].onset[0])] }
+                if v.name == "AX" || among("|IH|ER|", v.name) && !song.notes[i].starts { song.notes[i].onset = [tap_of(song.notes[i].onset[0])] }
             }
         }
     }

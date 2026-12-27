@@ -163,6 +163,7 @@ priv fn hushed(name: str) -> f64 {
     if name == "T" { return -6.0 }
     if name == "TH" { return 4.0 }
     if name == "HH" { return -6.5 }
+    if name == "h_" { return -4.5 }
     if name == "F" { return -12.0 }
     if among("|s|s'|s_|sh|sh_|shh|SH|", name) { return -4.0 }
     if name == "ts" { return -7.0 }

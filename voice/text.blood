@@ -4,6 +4,8 @@ namespace vavrik
 
 pub struct Reading {
     syllables: Vec<Vec<str>>,
+    /// Which syllables begin a word.
+    starts: Vec<bool>,
     /// Words whose stress or spelling had to be guessed.
     guessed: Vec<str>
 }
@@ -14,6 +16,15 @@ priv fn read_text(lang: str, text: str) -> Reading fails { Unreadable } {
         "en" => english(text)
         _ => fail Unreadable { why: "expected ru or en" }
     }
+}
+
+/// A word whose sounds are a guess, with those sounds; nothing if he knows the word.
+priv fn guess_of(lang: str, word: str) -> str {
+    let r = read_text(lang, word) catch { _ => return "" }
+    if r.guessed.is_empty() { return "" }
+    let out = "${r.guessed[0]} ="
+    for s in r.syllables { out.push(" ${joined_words(s, 0, s.len())}") }
+    out
 }
 
 /// Whether a list written as "|one|two|" holds this word.
@@ -55,7 +66,7 @@ priv fn legal_onset(w: Vec<str>, from: u64, to: u64, russian: bool) -> bool {
 }
 
 /// Splits one word between its vowels.
-priv fn split_word(w: Vec<str>, russian: bool, mut out: Vec<Vec<str>>) {
+priv fn split_word(w: Vec<str>, russian: bool, mut out: Vec<Vec<str>>, mut starts: Vec<bool>) {
     let cuts: Vec<u64> = [0]
     let last: Option<u64> = .None
     for i in 0..w.len() {
@@ -72,6 +83,7 @@ priv fn split_word(w: Vec<str>, russian: bool, mut out: Vec<Vec<str>>) {
         let part: Vec<str> = []
         for i in cuts[k]..cuts[k + 1] { part.push(w[i].clone()) }
         out.push(move part)
+        starts.push(k == 0)
     }
 }
 
@@ -101,6 +113,25 @@ priv fn ru_consonant(c: str) -> str {
     }
 }
 
+/// Everyday words whose stress is not where he would guess it.
+priv const STRESSED: str = "|он+а|он+о|он+и|мен+я|теб+я|себ+я|мо+я|тво+я|сво+я|моё|твоё|своё|мо+и|тво+и|сво+и|мо+ю|тво+ю|сво+ю|ег+о|её|ем+у|мо+его|тво+его|сво+его|мо+ему|тво+ему|сво+ему|ког+о|ком+у|чег+о|чем+у|тог+о|том+у|всег+о|всем+у|ничег+о|никог+о|ником+у|+этого|+этому|сам+а|сам+о|сам+и|пок+а|куд+а|туд+а|сюд+а|когд+а|тогд+а|всегд+а|никогд+а|пот+ом|оп+ять|д+орого|хоч+у|мог+у|одн+а|одн+о|од+ин|одн+и|почем+у|ещё|уж+е|"
+
+/// Everyday words that keep their `г`; in other words `-ого` and `-его` are read `-ово` and `-ево`.
+priv const FIRM_G: str = "|много|немного|намного|дорого|недорого|строго|убого|лого|"
+
+/// Puts the stress of an everyday word into its letters, and `ё` where people write `е`. Returns where it is, or -1.
+priv fn known_stress(mut c: Vec<str>) -> i64 {
+    let whole = joined_from(c, 0).replace("ё", "е")
+    for e in std.text.split(STRESSED, "|") {
+        if e.is_empty() || e.replace("+", "").replace("ё", "е") != whole { continue }
+        let at: i64 = -1
+        c.clear()
+        for g in glyphs(e) { if g == "+" { at = c.len().to_i64() } else { c.push(g.clone()) } }
+        return at
+    }
+    -1
+}
+
 priv fn russian(text: str) -> Reading {
     let words: Vec<Vec<str>> = []
     let guessed: Vec<str> = []
@@ -118,10 +149,11 @@ priv fn russian(text: str) -> Reading {
             if g == "+" { stress = c.len().to_i64() } else if g == "\u{301}" { stress = c.len().to_i64() - 1 } else { c.push(g.clone()) }
         }
         if c.is_empty() { continue }
+        if stress < 0 { stress = known_stress(mut c) }
         let whole = joined_from(c, 0)
         let v: Vec<u64> = []
         for i in 0..c.len() { if ru_vowel(c[i]) { v.push(i) } }
-        let weak = among("|не|ни|на|за|по|до|и|а|но|же|ли|бы|от|из|с|со|во|ко|об|для|без|под|над|при|про|", whole)
+        let weak = among("|не|ни|на|за|по|до|и|а|же|ли|бы|от|из|с|со|во|ко|об|для|без|под|над|при|про|", whole)
         if stress < 0 && !weak {
             for i in 0..c.len() { if stress < 0 && c[i] == "ё" { stress = i.to_i64() } }
             if stress < 0 && v.len() == 1 { stress = v[0].to_i64() }
@@ -131,7 +163,7 @@ priv fn russian(text: str) -> Reading {
             }
         }
         if whole == "что" || whole == "чтобы" || whole == "чтоб" { c[0] = "ш" }
-        if whole == "сегодня" || (c.len() > 3 && (whole.ends_with("ого") || whole.ends_with("его")) && whole != "много" && whole != "строго") {
+        if whole == "сегодня" || whole == "его" || (c.len() > 3 && (whole.ends_with("ого") || whole.ends_with("его")) && !among(FIRM_G, whole)) {
             let at = if whole == "сегодня" { 2 } else { c.len() - 2 }
             c[at] = "в"
         }
@@ -203,8 +235,9 @@ priv fn russian(text: str) -> Reading {
         for p in carry { words[k].push(p.clone()) }
     }
     let syllables: Vec<Vec<str>> = []
-    for w in words { split_word(w, true, mut syllables) }
-    Reading { syllables, guessed }
+    let starts: Vec<bool> = []
+    for w in words { split_word(w, true, mut syllables, mut starts) }
+    Reading { syllables, starts, guessed }
 }
 
 // English
@@ -214,6 +247,7 @@ priv const ONSETS: str = "|P L|P R|P Y|B L|B R|B Y|T R|T W|D R|K L|K R|K W|K Y|G
 priv fn english(text: str) -> Reading {
     let guessed: Vec<str> = []
     let syllables: Vec<Vec<str>> = []
+    let starts: Vec<bool> = []
     let word = ""
     let clean = std.text.lower(text).replace("’", "'")
     clean.push(" ")
@@ -226,20 +260,68 @@ priv fn english(text: str) -> Reading {
         while word.starts_with("'") { word = word[1..word.len()].clone() }
         while word.ends_with("'") { word = word[0..word.len() - 1].clone() }
         if word.is_empty() { continue }
-        let entry = "|$word "
-        let at = KNOWN.find(entry) ?? std.u64.MAX
-        let p: Vec<str> = []
-        if at == std.u64.MAX {
+        let p = known_sounds(word)
+        if p.is_empty() { p = with_ending(word) }
+        if p.is_empty() {
             guessed.push(word.clone())
             p = spell(word)
-        } else {
-            let from = at + entry.len()
-            add_sounds(mut p, KNOWN[from..(KNOWN.find_from("|", from) ?? KNOWN.len())])
         }
-        split_word(p, false, mut syllables)
+        split_word(p, false, mut syllables, mut starts)
         word = ""
     }
-    Reading { syllables, guessed }
+    Reading { syllables, starts, guessed }
+}
+
+/// The sounds of a listed word, or nothing.
+priv fn known_sounds(word: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let entry = "|$word "
+    let at = KNOWN.find(entry) ?? return out
+    let from = at + entry.len()
+    add_sounds(mut out, KNOWN[from..(KNOWN.find_from("|", from) ?? KNOWN.len())])
+    out
+}
+
+/// The sounds of a listed word with -s, -ing or -ed, or nothing.
+priv fn with_ending(word: str) -> Vec<str> {
+    let n = word.len()
+    let out: Vec<str> = []
+    if n < 4 { return out }
+    if word.ends_with("s") && !word.ends_with("ss") {
+        out = known_sounds(if word.ends_with("'s") { word[0..n - 2] } else { word[0..n - 1] })
+        if out.is_empty() && word.ends_with("ies") { out = known_sounds("${word[0..n - 3]}y") } else if out.is_empty() && word.ends_with("es") { out = known_sounds(word[0..n - 2]) }
+        if out.len() > 0 { add_sounds(mut out, plural_of(out[out.len() - 1])) }
+    } else if word.ends_with("ing") {
+        out = stem_of(word[0..n - 3])
+        if out.len() > 0 { add_sounds(mut out, "IH NG") }
+    } else if word.ends_with("ed") {
+        out = if word.ends_with("ied") { known_sounds("${word[0..n - 3]}y") } else { stem_of(word[0..n - 2]) }
+        if out.len() > 0 { add_sounds(mut out, past_of(out[out.len() - 1])) }
+    }
+    out
+}
+
+priv fn plural_of(last: str) -> str { if among("|S|Z|SH|CH|JH|", last) { "AX Z" } else if among("|P|T|K|F|TH|", last) { "S" } else { "Z" } }
+
+priv fn past_of(last: str) -> str { if among("|T|D|", last) { "AX D" } else if among("|P|K|F|S|SH|CH|TH|", last) { "T" } else { "D" } }
+
+/// The listed word that -ing or -ed was put on: `mak` is make, `stopp` is stop, `open` is open.
+priv fn stem_of(s: str) -> Vec<str> {
+    let n = s.len()
+    let vowels: u64 = 0
+    for i in 0..n { if is_aeiouy(s, i) { vowels += 1 } }
+    let none: Vec<str> = []
+    if n < 2 || vowels == 0 { return none }
+    let long = known_sounds("${s}e")
+    if long.len() > 0 { return long }
+    // A short word such as `hop` doubles its last letter, so `hoping` does not come from it.
+    let doubles = vowels == 1 && is_aeiouy(s, n - 2) && !is_aeiouy(s, n - 1) && !among("|w|x|", s[n - 1..n])
+    if !doubles {
+        let same = known_sounds(s)
+        if same.len() > 0 { return same }
+    }
+    if s[n - 1..n] == s[n - 2..n - 1] { return known_sounds(s[0..n - 1]) }
+    none
 }
 
 priv const RULES: str = "tion=SH AX N|ight=AY T|ough=AO|augh=AO|eigh=EY|tch=CH|dge=JH|sch=S K|igh=AY|ear=IH R|air=EH R|oor=AO R|our=AW ER|ire=AY ER|are=EH R|ore=AO R|ure=Y UH R|ere=IH R|ing=IH NG|all=AO L|ch=CH|sh=SH|th=TH|ph=F|wh=W|ck=K|ng=NG|nk=NG K|qu=K W|kn=N|wr=R|ee=IY|ea=IY|oo=UW|oa=OW|ai=EY|ay=EY|oi=OY|oy=OY|ou=AW|ow=OW|au=AO|aw=AO|ew=UW|ue=UW|ie=IY|ei=IY|ey=IY|ar=AA R|er=ER|ir=ER|ur=ER|or=AO R|bb=B|dd=D|ff=F|ll=L|mm=M|nn=N|pp=P|ss=S|tt=T"
@@ -262,11 +344,15 @@ priv fn spell(whole: str) -> Vec<str> {
         let before = if i > 0 { is_aeiouy(word, i - 1) } else { false }
         if spoken && rest == "e" { break }
         if spoken && rest == "ed" {
-            add_sounds(mut out, if among("|T|D|", last) { "AX D" } else if among("|P|K|F|S|SH|CH|TH|", last) { "T" } else { "D" })
+            add_sounds(mut out, past_of(last))
             break
         }
         if spoken && rest == "es" {
             add_sounds(mut out, if among("|S|Z|SH|CH|JH|", last) { "AX Z" } else { "Z" })
+            break
+        }
+        if !spoken && among("|ie|ies|ied|", rest) {
+            add_sounds(mut out, match rest { "ie" => "AY", "ies" => "AY Z", _ => "AY D" })
             break
         }
         if spoken && rest == "le" && !before {
@@ -299,7 +385,7 @@ priv fn spell(whole: str) -> Vec<str> {
             "y" => if i == 0 { "Y" } else if end && spoken { "IY" } else if end || long { "AY" } else { "IH" }
             "c" => if front { "S" } else { "K" }
             "g" => if front && i > 0 { "JH" } else { "G" }
-            "s" => if (end && buzzed) || (before && open) { "Z" } else { "S" }
+            "s" => if (end && buzzed && !hissed(word, out)) || (before && open) { "Z" } else { "S" }
             "x" => "K S", "b" => "B", "d" => "D", "f" => "F", "h" => "HH", "j" => "JH", "k" => "K", "q" => "K", "l" => "L"
             "m" => "M", "n" => "N", "p" => "P", "r" => "R", "t" => "T", "v" => "V", "w" => "W", "z" => "Z", _ => ""
         })
@@ -308,7 +394,17 @@ priv fn spell(whole: str) -> Vec<str> {
     out
 }
 
+/// Whether the last `s` stays an `s` after a vowel, as in yes, bus and this: it does unless it is a plural.
+priv fn hissed(word: str, before: Vec<str>) -> bool {
+    let n = word.len()
+    if n < 3 || is_aeiouy(word, n - 3) && !(n == 3 && word.starts_with("y")) { return false }
+    let vowels: u64 = 0
+    for p in before { if sung_vowel(p) { vowels += 1 } }
+    let letter = word[n - 2..n - 1].clone()
+    among("|i|u|", letter) || (among("|a|e|", letter) && vowels == 1)
+}
+
 priv fn is_aeiouy(word: str, i: u64) -> bool { i < word.len() && among("|a|e|i|o|u|y|", word[i..i + 1]) }
 
 /// Common words that spelling rules get wrong.
-priv const KNOWN: str = "|a AX|about AX B AW T|above AX B AH V|accrued AX K R UW D|after AE F T ER|again AX G EH N|air EH R|all AO L|alone AX L OW N|along AX L AO NG|am AE M|an AE N|and AE N D|another AX N AH DH ER|any EH N IY|are AA R|around AX R AW N D|as AE Z|ask AE S K|asking AE S K IH NG|asleep AX S L IY P|at AE T|awake AX W EY K|away AX W EY|baby B EY B IY|back B AE K|be B IY|bear B EH R|because B IH K AO Z|been B IH N|being B IY IH NG|big B IH G|bit B IH T|blessed B L EH S T|blue B L UW|body B AA D IY|book B UH K|both B OW TH|break B R EY K|bricks B R IH K S|broken B R OW K AX N|brother B R AH DH ER|building B IH L D IH NG|buried B EH R IY D|burn B ER N|busy B IH Z IY|but B AH T|call K AO L|can K AE N|can't K AE N T|candle K AE N D AX L|candles K AE N D AX L Z|care K EH R|celebrity S AX L EH B R AX T IY|chair CH EH R|change CH EY N JH|climb K L AY M|climbing K L AY M IH NG|coin K OY N|cold K OW L D|collapsing K AX L AE P S IH NG|come K AH M|computer K AX M P Y UW T ER|concerned K AX N S ER N D|could K UH D|croak K R OW K|dead D EH D|debt D EH T|demands D IH M AE N D Z|didn't D IH D AX N T|dive D AY V|do D UW|does D AH Z|doesn't D AH Z AX N T|dollar D AA L ER|dollars D AA L ER Z|don't D OW N T|done D AH N|door D AO R|down D AW N|dream D R IY M|earn ER N|eat IY T|end EH N D|ended EH N D AX D|enough IH N AH F|ever EH V ER|every EH V R IY|everything EH V R IY TH IH NG|eye AY|eyes AY Z|fall F AO L|falling F AO L IH NG|far F AA R|feel F IY L|fight F AY T|find F AY N D|finish F IH N IH SH|floor F L AO R|food F UW D|foot F UH T|for F AO R|friend F R EH N D|friends F R EH N D Z|frog F R AA G|from F R AH M|get G EH T|girl G ER L|give G IH V|go G OW|going G OW IH NG|gone G AO N|gonna G AH N AX|good G UH D|great G R EY T|had HH AE D|hair HH EH R|hand HH AE N D|hands HH AE N D Z|hard HH AA R D|harder HH AA R D ER|has HH AE Z|have HH AE V|he HH IY|he's HH IY Z|head HH EH D|headphones HH EH D F OW N Z|headset HH EH D S EH T|hear HH IH R|heart HH AA R T|hello HH AX L OW|her HH ER|here HH IH R|hey HH EY|his HH IH Z|honey HH AH N IY|how HH AW|huh HH AH|i AY|i'd AY D|i'll AY L|i'm AY M|i've AY V|if IH F|in IH N|innovating IH N AX V EY T IH NG|inside IH N S AY D|into IH N T UW|is IH Z|isn't IH Z AX N T|it IH T|it's IH T S|joke JH OW K|just JH AH S T|keep K IY P|keeps K IY P S|kill K IH L|kind K AY N D|knock N AA K|knocking N AA K IH NG|know N OW|known N OW N|laugh L AE F|left L EH F T|less L EH S|let's L EH T S|light L AY T|like L AY K|little L IH T AX L|live L IH V|long L AO NG|longer L AO NG G ER|look L UH K|love L AH V|make M EY K|many M EH N IY|matter M AE T ER|me M IY|mean M IY N|mention M EH N SH AX N|messy M EH S IY|mic M AY K|microphone M AY K R AX F OW N|mind M AY N D|money M AH N IY|more M AO R|most M OW S T|mother M AH DH ER|much M AH CH|multi M AH L T IY|music M Y UW Z IH K|must M AH S T|my M AY|myself M AY S EH L F|need N IY D|never N EH V ER|night N AY T|no N OW|no one's N OW W AH N Z|noise N OY Z|none N AH N|noodle N UW D AX L|noodles N UW D AX L Z|not N AA T|nothing N AH TH IH NG|now N AW|ocean OW SH AX N|of AH V|off AO F|oh OW|okay OW K EY|old OW L D|on AA N|once W AH N S|one W AH N|one's W AH N Z|only OW N L IY|open OW P AX N|or AO R|other AH DH ER|outpace AW T P EY S|outside AW T S AY D|over OW V ER|pay P EY|people P IY P AX L|phone F OW N|plan P L AE N|please P L IY Z|poor P AO R|pretty P R IH T IY|promise P R AA M AX S|promising P R AA M AX S IH NG|put P UH T|ready R EH D IY|really R IY L IY|relentless R IH L EH N T L AX S|ribbit R IH B IH T|right R AY T|room R UW M|said S EH D|say S EY|saying S EY IH NG|says S EH Z|screen S K R IY N|see S IY|self S EH L F|seven S EH V AX N|she SH IY|she's SH IY Z|shoe SH UW|shoes SH UW Z|should SH UH D|sign S AY N|sing S IH NG|singing S IH NG IH NG|sleep S L IY P|small S M AO L|so S OW|socks S AA K S|some S AH M|something S AH M TH IH NG|something's S AH M TH IH NG Z|soon S UW N|stairs S T EH R Z|still S T IH L|sure SH UH R|take T EY K|takes T EY K S|talk T AO K|tell T EH L|than DH AE N|that DH AE T|that's DH AE T S|the DH AX|their DH EH R|them DH EH M|then DH EH N|there DH EH R|there's DH EH R Z|these DH IY Z|they DH EY|thing TH IH NG|things TH IH NG Z|this DH IH S|those DH OW Z|though DH OW|thought TH AO T|through TH R UW|time T AY M|tiny T AY N IY|to T UW|today T AX D EY|told T OW L D|tomorrow T AX M AA R OW|tonight T AX N AY T|too T UW|true T R UW|two T UW|under AH N D ER|understand AH N D ER S T AE N D|up AH P|us AH S|vavrik V AA V R IH K|very V EH R IY|voice V OY S|walk W AO K|want W AA N T|was W AA Z|wasn't W AA Z AX N T|watch W AA CH|water W AO T ER|we W IY|wear W EH R|were W ER|what W AH T|what's W AH T S|whatever W AH T EH V ER|when W EH N|where W EH R|while W AY L|who HH UW|whose HH UW Z|why W AY|with W IH TH|without W IH TH AW T|won't W OW N T|wonder W AH N D ER|word W ER D|words W ER D Z|work W ER K|working W ER K IH NG|world W ER L D|would W UH D|yeah Y AE|you Y UW|you're Y AO R|your Y AO R|yourself Y AO R S EH L F"
+priv const KNOWN: str = "|a AX|about AX B AW T|above AX B AH V|accrued AX K R UW D|after AE F T ER|again AX G EH N|ago AX G OW|ah AA|air EH R|alive AX L AY V|all AO L|almost AO L M OW S T|alone AX L OW N|along AX L AO NG|already AO L R EH D IY|also AO L S OW|always AO L W EY Z|am AE M|an AE N|and AE N D|angel EY N JH AX L|angels EY N JH AX L Z|angry AE NG G R IY|animal AE N AX M AX L|another AX N AH DH ER|answer AE N S ER|any EH N IY|anybody EH N IY B AA D IY|anymore EH N IY M AO R|anyone EH N IY W AH N|anything EH N IY TH IH NG|apart AX P AA R T|are AA R|aren't AA R AX N T|around AX R AW N D|arrive AX R AY V|as AE Z|ask AE S K|asking AE S K IH NG|asleep AX S L IY P|at AE T|autumn AO T AX M|awake AX W EY K|away AX W EY|baby B EY B IY|back B AE K|bathe B EY DH|be B IY|bear B EH R|beautiful B Y UW T AX F AX L|beauty B Y UW T IY|because B IH K AO Z|become B IH K AH M|been B IH N|begin B IH G IH N|behind B IH HH AY N D|being B IY IH NG|beside B IH S AY D|between B IH T W IY N|beyond B IH Y AA N D|big B IH G|bit B IH T|blessed B L EH S T|blind B L AY N D|blood B L AH D|blue B L UW|body B AA D IY|book B UH K|both B OW TH|bread B R EH D|break B R EY K|breath B R EH TH|breathe B R IY DH|bricks B R IH K S|broken B R OW K AX N|brother B R AH DH ER|building B IH L D IH NG|buried B EH R IY D|burn B ER N|bury B EH R IY|busy B IH Z IY|but B AH T|bye B AY|call K AO L|calm K AA M|camera K AE M R AX|can K AE N|can't K AE N T|candle K AE N D AX L|candles K AE N D AX L Z|care K EH R|carry K AE R IY|celebrity S AX L EH B R AX T IY|chair CH EH R|change CH EY N JH|child CH AY L D|christmas K R IH S M AX S|city S IH T IY|climb K L AY M|climbing K L AY M IH NG|clothes K L OW Z|coin K OY N|cold K OW L D|collapsing K AX L AE P S IH NG|color K AH L ER|comb K OW M|come K AH M|comfort K AH M F ER T|computer K AX M P Y UW T ER|concerned K AX N S ER N D|cookie K UH K IY|could K UH D|couldn't K UH D AX N T|country K AH N T R IY|couple K AH P AX L|course K AO R S|cousin K AH Z AX N|cover K AH V ER|croak K R OW K|crowd K R AW D|cute K Y UW T|danger D EY N JH ER|dead D EH D|death D EH TH|debt D EH T|demands D IH M AE N D Z|didn't D IH D AX N T|different D IH F R AX N T|dive D AY V|do D UW|does D AH Z|doesn't D AH Z AX N T|dollar D AA L ER|dollars D AA L ER Z|don't D OW N T|done D AH N|door D AO R|down D AW N|dream D R IY M|drown D R AW N|dying D AY IH NG|early ER L IY|earn ER N|earth ER TH|eat IY T|either IY DH ER|eleven IH L EH V AX N|end EH N D|ended EH N D AX D|enough IH N AH F|evening IY V N IH NG|ever EH V ER|every EH V R IY|everybody EH V R IY B AA D IY|everyone EH V R IY W AH N|everything EH V R IY TH IH NG|everywhere EH V R IY W EH R|except IH K S EH P T|eye AY|eyes AY Z|fall F AO L|falling F AO L IH NG|family F AE M L IY|famous F EY M AX S|far F AA R|father F AA DH ER|feather F EH DH ER|feel F IY L|fight F AY T|find F AY N D|finger F IH NG G ER|finish F IH N IH SH|floor F L AO R|flower F L AW ER|flowers F L AW ER Z|food F UW D|foot F UH T|for F AO R|forever F ER EH V ER|forget F ER G EH T|forgive F ER G IH V|forgot F ER G AA T|forgotten F ER G AA T AX N|four F AO R|friend F R EH N D|friends F R EH N D Z|frog F R AA G|from F R AH M|front F R AH N T|full F UH L|future F Y UW CH ER|get G EH T|ghost G OW S T|girl G ER L|give G IH V|glove G L AH V|go G OW|going G OW IH NG|gold G OW L D|golden G OW L D AX N|gone G AO N|gonna G AH N AX|good G UH D|goodbye G UH D B AY|great G R EY T|guess G EH S|guitar G IH T AA R|guy G AY|had HH AE D|hair HH EH R|half HH AE F|hand HH AE N D|hands HH AE N D Z|hard HH AA R D|harder HH AA R D ER|has HH AE Z|hasn't HH AE Z AX N T|have HH AE V|haven't HH AE V AX N T|he HH IY|he'd HH IY D|he'll HH IY L|he's HH IY Z|head HH EH D|headphones HH EH D F OW N Z|headset HH EH D S EH T|hear HH IH R|heart HH AA R T|heaven HH EH V AX N|heavy HH EH V IY|hello HH AX L OW|her HH ER|here HH IH R|hero HH IH R OW|hey HH EY|his HH IH Z|hold HH OW L D|honey HH AH N IY|hour AW ER|hours AW ER Z|house HH AW S|how HH AW|huh HH AH|human HH Y UW M AX N|hundred HH AH N D R AX D|hungry HH AH NG G R IY|i AY|i'd AY D|i'll AY L|i'm AY M|i've AY V|idea AY D IY AX|if IH F|in IH N|innovating IH N AX V EY T IH NG|inside IH N S AY D|into IH N T UW|is IH Z|island AY L AX N D|isn't IH Z AX N T|it IH T|it'll IH T AX L|it's IH T S|joke JH OW K|july JH AX L AY|just JH AH S T|keep K IY P|keeps K IY P S|kill K IH L|kind K AY N D|knock N AA K|knocking N AA K IH NG|know N OW|known N OW N|la L AA|language L AE NG G W AX JH|laugh L AE F|learn L ER N|left L EH F T|less L EH S|let's L EH T S|light L AY T|like L AY K|lion L AY AX N|listen L IH S AX N|little L IH T AX L|live L IH V|lonely L OW N L IY|long L AO NG|longer L AO NG G ER|look L UH K|lose L UW Z|love L AH V|lover L AH V ER|lying L AY IH NG|machine M AX SH IY N|magic M AE JH IH K|make M EY K|many M EH N IY|matter M AE T ER|maybe M EY B IY|me M IY|mean M IY N|memories M EH M ER IY Z|memory M EH M ER IY|mention M EH N SH AX N|messy M EH S IY|mic M AY K|microphone M AY K R AX F OW N|million M IH L Y AX N|mind M AY N D|minute M IH N AX T|mirror M IH R ER|monday M AH N D EY|money M AH N IY|month M AH N TH|more M AO R|most M OW S T|mother M AH DH ER|mountain M AW N T AX N|move M UW V|movie M UW V IY|much M AH CH|multi M AH L T IY|music M Y UW Z IH K|must M AH S T|my M AY|myself M AY S EH L F|na N AA|nature N EY CH ER|need N IY D|neighbor N EY B ER|neither N IY DH ER|never N EH V ER|night N AY T|no N OW|no one's N OW W AH N Z|nobody N OW B AA D IY|noise N OY Z|none N AH N|noodle N UW D AX L|noodles N UW D AX L Z|not N AA T|nothing N AH TH IH NG|now N AW|nowhere N OW W EH R|ocean OW SH AX N|of AH V|off AO F|often AO F AX N|oh OW|okay OW K EY|old OW L D|on AA N|once W AH N S|one W AH N|one's W AH N Z|only OW N L IY|ooh UW|open OW P AX N|or AO R|orange AO R AX N JH|other AH DH ER|outpace AW T P EY S|outside AW T S AY D|over OW V ER|patient P EY SH AX N T|pay P EY|people P IY P AX L|phone F OW N|picture P IH K CH ER|plan P L AE N|please P L IY Z|poor P AO R|pretty P R IH T IY|promise P R AA M AX S|promising P R AA M AX S IH NG|pull P UH L|push P UH SH|put P UH T|question K W EH S CH AX N|quiet K W AY AX T|radio R EY D IY OW|rather R AE DH ER|ready R EH D IY|really R IY L IY|relentless R IH L EH N T L AX S|ribbit R IH B IH T|right R AY T|river R IH V ER|river's R IH V ER Z|roll R OW L|room R UW M|said S EH D|salt S AO L T|say S EY|saying S EY IH NG|says S EH Z|screen S K R IY N|second S EH K AX N D|secret S IY K R AX T|see S IY|self S EH L F|seven S EH V AX N|shadow SH AE D OW|she SH IY|she'd SH IY D|she'll SH IY L|she's SH IY Z|shoe SH UW|shoes SH UW Z|should SH UH D|shoulder SH OW L D ER|shouldn't SH UH D AX N T|sign S AY N|sing S IH NG|singing S IH NG IH NG|single S IH NG G AX L|sleep S L IY P|small S M AO L|so S OW|socks S AA K S|soldier S OW L JH ER|some S AH M|somebody S AH M B AA D IY|someone S AH M W AH N|something S AH M TH IH NG|something's S AH M TH IH NG Z|sometimes S AH M T AY M Z|somewhere S AH M W EH R|son S AH N|soon S UW N|sorry S AA R IY|soul S OW L|special S P EH SH AX L|spirit S P IH R AX T|stairs S T EH R Z|still S T IH L|stomach S T AH M AX K|strange S T R EY N JH|stronger S T R AO NG G ER|sugar SH UH G ER|sure SH UH R|table T EY B AX L|take T EY K|takes T EY K S|talk T AO K|tell T EH L|than DH AE N|that DH AE T|that's DH AE T S|the DH AX|their DH EH R|them DH EH M|themselves DH AX M S EH L V Z|then DH EH N|there DH EH R|there's DH EH R Z|these DH IY Z|they DH EY|they'd DH EY D|they'll DH EY L|they're DH EH R|they've DH EY V|thing TH IH NG|things TH IH NG Z|this DH IH S|those DH OW Z|though DH OW|thought TH AO T|through TH R UW|tiger T AY G ER|time T AY M|tiny T AY N IY|to T UW|today T AX D EY|toe T OW|together T AX G EH DH ER|told T OW L D|tomorrow T AX M AA R OW|tongue T AH NG|tonight T AX N AY T|too T UW|touch T AH CH|town T AW N|travel T R AE V AX L|trouble T R AH B AX L|true T R UW|two T UW|uh AH|under AH N D ER|understand AH N D ER S T AE N D|up AH P|us AH S|use Y UW Z|used Y UW Z D|usually Y UW ZH AX L IY|vavrik V AA V R IH K|very V EH R IY|village V IH L AX JH|violin V AY AX L IH N|voice V OY S|walk W AO K|wanna W AA N AX|want W AA N T|was W AA Z|wash W AA SH|wasn't W AA Z AX N T|watch W AA CH|water W AO T ER|we W IY|we'd W IY D|we'll W IY L|wear W EH R|weather W EH DH ER|were W ER|weren't W ER AX N T|what W AH T|what's W AH T S|whatever W AH T EH V ER|when W EH N|where W EH R|while W AY L|who HH UW|whole HH OW L|whose HH UW Z|why W AY|wild W AY L D|with W IH TH|without W IH TH AW T|woman W UH M AX N|women W IH M AX N|won W AH N|won't W OW N T|wonder W AH N D ER|wonderful W AH N D ER F AX L|wood W UH D|word W ER D|words W ER D Z|work W ER K|working W ER K IH NG|world W ER L D|worry W ER IY|worth W ER TH|would W UH D|wouldn't W UH D AX N T|yeah Y AE|you Y UW|you'd Y UW D|you'll Y UW L|you're Y AO R|you've Y UW V|young Y AH NG|your Y AO R|yourself Y AO R S EH L F|zero Z IH R OW"

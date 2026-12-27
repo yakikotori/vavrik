@@ -1,0 +1,102 @@
+namespace vavrik
+
+// What the readers of scores, curves, mix.txt and words accept, and what they refuse.
+
+/// Why a reader refused a text, or nothing if it took it.
+priv fn refusal(what: str, text: str) -> str {
+    try {
+        match what {
+            "curve" => { let _ = read_curve(text)? }
+            "mix" => { let _ = parse_mix(text)? }
+            _ => { let _ = parse_score(text)? }
+        }
+    } catch { Unreadable { why } => return why.clone() }
+    ""
+}
+
+test "nan and inf are refused in every file" {
+    for x in ["nan", "inf", "-inf", "1e999"] {
+        assert refusal("curve", "0 $x\n1 50\n").len() > 0
+        assert refusal("mix", "track lead m 0 $x\n").len() > 0 && refusal("mix", "track lead m 0 0\noffset $x\n").len() > 0
+        assert refusal("score", "A3 $x か\n").len() > 0 && refusal("score", "A3 1 か loud=$x\n").len() > 0
+    }
+    assert refusal("score", "A3 1/0 か\n").len() > 0
+}
+
+test "a curve of one point is held, and time only runs forwards" {
+    let one = read_curve("0.5 50\n")?
+    assert one.len() == 2 && one[1].t == 1.5 && one[1].v == 50.0
+    assert refusal("curve", "0 50\n1 51\n0.5 52\n").contains("line 3")
+    let same = read_curve("0 50\n1 51\n1 52\n2 53\n")?
+    assert same.len() == 3 && same[1].v == 52.0
+    assert read_curve("\n")?.is_empty()
+}
+
+test "two tracks cannot share a name, and a level is not negative" {
+    assert refusal("mix", "track lead m 0 0\ntrack low m 0 0\ntrack lead m 0 -3\n").contains("already a track")
+    assert refusal("mix", "track lead m 0 0\nlevel 1 -0.5\n").contains("level")
+    assert refusal("mix", "track lead m 0 0\nlevel 1 0\n").is_empty()
+}
+
+test "bending a curve changes only the bent lines, whatever lies between them" {
+    let c = "0.0\t50\r\n\r\n  0.5   51\r\n1.0\t52\r\n1.0 53\r\n\n1.5 54"
+    let old = read_curve(c)?
+    let new = old.clone()
+    new[1].v = 60.0
+    new[2].v = 61.0
+    let out = bend(c, old, new)
+    assert out == "0.0\t50\r\n\r\n0.5 60.0000\r\n1.0\t52\r\n1.0 61.0000\r\n\n1.5 54"
+    let back = read_curve(out)?
+    for i in 0..new.len() { assert back[i].t == new[i].t && back[i].v == new[i].v }
+    let one = read_curve("0 50\n")?
+    let up: Vec<Point> = [Point { t: 0.0, v: 51.0 }, Point { t: 1.0, v: 51.0 }]
+    assert bend("0 50\n", one, up) == "0 51.0000\n1.0000 51.0000\n"
+}
+
+priv fn read_as(lang: str, t: str) -> str fails { Unreadable } {
+    let out = ""
+    for s in read_text(lang, t)?.syllables { out.push("${if out.is_empty() { "" } else { "|" }}${joined_words(s, 0, s.len())}") }
+    out
+}
+
+test "everyday English words sound right" {
+    assert read_as("en", "yes bus gas this")? == "Y EH S|B AH S|G AE S|DH IH S"
+    assert read_as("en", "goes days flies dogs loves")? == "G OW Z|D EY Z|F L AY Z|D AA G Z|L AH V Z"
+    assert read_as("en", "river living coming die heaven lonely together")? == "R IH|V ER|L IH|V IH NG|K AH|M IH NG|D AY|HH EH|V AX N|L OW N|L IY|T AX|G EH|DH ER"
+    assert read_as("en", "wanted getting makes")? == "W AA N|T AX D|G EH|T IH NG|M EY K S"
+    assert read_as("en", "shed hoping")? == "SH EH D|HH OW|P IH NG"
+}
+
+test "the list of English words is in order" {
+    let last = ""
+    for e in std.text.split(KNOWN, "|") {
+        if e.is_empty() { continue }
+        let cut: u64 = 0
+        while e.byte(cut) != 32 || e.byte(cut + 1) > 90 { cut += 1 }
+        let word = e[0..cut].clone()
+        assert last < word
+        last = word
+    }
+}
+
+test "everyday Russian words sound right" {
+    assert read_as("ru", "его")? == "j I|v o" && read_as("ru", "красн+ого")? == "k r a|s n o|v @"
+    assert read_as("ru", "много немного дорого строго")? == "m n o|g @|n' I m|n o|g @|d o|r @|g @|s t r o|g @"
+    assert read_as("ru", "но")? == "n o"
+    assert read_as("ru", "она меня моя мое когда потом хочу одна один")? == "a|n a|m' I|n' a|m a|j a|m a|j o|k a|g d a|p a|t o m|h a|ch u|a|d n a|a|d' i n"
+    assert read_text("ru", "она моё сама")?.guessed.is_empty()
+    assert read_as("ru", "п+отом")? == "p o|t @ m"
+}
+
+/// Which notes of a score are known to begin a word, as 1 and 0.
+priv fn beginnings(s: str) -> str fails { Unreadable } {
+    let o = ""
+    for n in parse_score(s)?.notes { o.push(if n.starts { "1" } else { "0" }) }
+    o
+}
+
+test "a score tells where words begin when it can" {
+    assert beginnings("lyrics en my water tip\nA3 1\nA3 1\nA3 1\nA3 1\n")? == "1101"
+    assert beginnings("A3 1 M AY % \"my\"\nA3 1 W AO % \"wa\"\nA3 1 T ER % \"ter\"\nA3 1 T IH P % \"tip\"\n")? == "1101"
+    assert beginnings("A3 1 T IH % \"tip\"\nA3 1 - P\nA3 1 T IH P % sing it softly\nA3 1 T IH P\nA3 1 か\n")? == "10000"
+}

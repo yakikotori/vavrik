@@ -455,9 +455,38 @@ priv fn loudness(x: Vec<Pair>) -> f64 {
     (sum / std.num.max(2 * x.len(), 1).to_f64()).sqrt()
 }
 
+/// How loud it is while anything sounds: tenths of a second far below the rest count as silence.
+priv fn sounding(x: Vec<Pair>) -> f64 {
+    let power: Vec<f64> = []
+    let loudest: f64 = 0.0
+    let at: u64 = 0
+    while at < x.len() {
+        let to = std.num.min(at + 4800, x.len())
+        let sum = 0.0
+        for i in at..to { sum += x[i].l * x[i].l + x[i].r * x[i].r }
+        power.push(sum / (2 * (to - at)).to_f64())
+        loudest = most(loudest, power[power.len() - 1])
+        at = to
+    }
+    let sum = 0.0
+    let n: u64 = 0
+    for p in power {
+        if p <= 0.003 * loudest { continue }
+        sum += p
+        n += 1
+    }
+    (sum / std.num.max(n, 1).to_f64()).sqrt()
+}
+
+/// How far a part may stand above the loudness asked of the whole when the rest is silence.
+priv const STANDS_OUT: f64 = 1.5
+
+/// What brings a sound to a loudness. Long rests do not push the little that sounds into the ceiling.
+priv fn gain_to(x: Vec<Pair>, target: f64) -> f64 { target / most(most(loudness(x), sounding(x) / STANDS_OUT), 0.000000001) }
+
 /// Scales to a loudness; the soft ceiling only touches peaks.
 priv fn level_to(mut x: Vec<Pair>, target: f64) {
-    let g = target / most(loudness(x), 0.000000001)
+    let g = gain_to(x, target)
     for i in 0..x.len() { x[i] = Pair { l: soften(x[i].l * g, 0.85), r: soften(x[i].r * g, 0.85) } }
 }
 

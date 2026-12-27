@@ -21,7 +21,10 @@ priv fn wrong_usage(line: str) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn opened(dir: str) -> Desk needs { std.sys.Fs } fails { Unreadable } {
-    if !(std.sys.Fs.exists("$dir/mix.txt") catch { _ => false }) { fail typo("`$dir` is not a song: it has no mix.txt. `vavrik new` makes one") }
+    if !(std.sys.Fs.exists("$dir/mix.txt") catch { _ => false }) {
+        let other = song_file(dir) catch { _ => "" }
+        fail typo(if other.is_empty() { "`$dir` is not a song: it has no mix.txt. `vavrik new $dir` makes one" } else { "`$dir` has $other but no mix.txt. Put mix.txt back, from $dir/history if it is there, or write one with a line `track lead m 0 0`; `vavrik new` will not touch this folder" })
+    }
     open_desk(dir)?
 }
 
@@ -39,7 +42,7 @@ priv fn carry_out(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.
             if n != 2 && n != 4 { return wrong_usage("show SONG [FROM TO]") }
             let d = opened(a[1])?
             if n == 2 { say(phrases_text(d)) } else {
-                let s = notes_text(d, decimal(a[2])?, decimal(a[3])?)
+                let s = notes_text(d, moment(a[2])?, moment(a[3])?)
                 say(if s.is_empty() { "nothing starts there\n" } else { s })
             }
             say("rev ${rev_of(d.home)}\n")
@@ -47,23 +50,33 @@ priv fn carry_out(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.
         "do" => return edit_by_text(a)?
         "undo" => {
             if n != 2 { return wrong_usage("undo SONG") }
-            let before = opened(a[1])?
-            step_back(before.home.dir)?
-            let d = opened(a[1])?
-            say("${difference(before, d)}rev ${rev_of(d.home)}\n")
+            // The song as it is now may be what needs undoing, so it does not have to be readable.
+            let before = try opened(a[1])
+            say(step_back(a[1])?)
+            let d = opened(a[1]) catch { Unreadable { why } => fail typo("${bare(why)}. The undo is done, but the song still cannot be read; `undo` again goes further back") }
+            if before is .Ok(b) { if b.tune.pages.len() == d.tune.pages.len() {
+                let changes = difference(b, d)
+                // Other files or settings may have come back, as the lines above say.
+                if changes != "nothing changed\n" { say(changes) }
+            } }
+            say("rev ${rev_of(d.home)}\n")
         }
         "check" => {
             if n != 2 { return wrong_usage("check SONG") }
             let d = opened(a[1])?
             let (text, bad) = problems(d)
+            let (more, guessed) = strict_look(d)
+            text.push(more)
+            if more.len() > 0 { bad += 1 }
             say(if text.is_empty() { "no problems found\n" } else { text })
+            say(guess_line(guessed))
             return if bad > 0 { 1 } else { 0 }
         }
         "hear" => {
             if n != 5 { return wrong_usage("hear SONG FROM TO OUTDIR") }
             let d = opened(a[1])?
-            let from = decimal(a[2])? - d.home.offset
-            let to = decimal(a[3])? - d.home.offset
+            let from = moment(a[2])? - d.home.offset
+            let to = moment(a[3])? - d.home.offset
             if to <= from { fail typo("the passage ends before it begins") }
             if std.sys.Fs.exists("${a[4]}/mix.txt")? && !std.sys.Fs.exists("${a[4]}/.passage")? { fail typo("${a[4]} is a song; choose another folder for the passage") }
             std.sys.Fs.make_dir_all(a[4])?
@@ -96,10 +109,10 @@ priv fn carry_out(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.
             if n < 4 { return wrong_usage("measure SONG SINGER.wav VERSE_START...") }
             let d = opened(a[1])?
             let verses: Vec<f64> = []
-            for k in 3..n { verses.push(decimal(a[k])?) }
+            for k in 3..n { verses.push(moment(a[k])?) }
             let x = wav_read(std.sys.Fs.read(a[2])?)?
             let text = guide_text(d, split_pairs(x, x.len()), verses)
-            if std.sys.Fs.exists("${a[1]}/guide.txt")? { keep_old(a[1])? }
+            keep_old(a[1], new_backup(a[1])?, ["guide.txt"])?
             std.sys.Fs.write_atomic("${a[1]}/guide.txt", text)?
             say("wrote ${a[1]}/guide.txt with ${verses.len()} verses; run it again if you move notes in time\n")
         }
@@ -116,12 +129,12 @@ priv fn carry_out(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.
 priv fn edit_by_text(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Unreadable, std.sys.IoError, std.Malformed } {
     let dry = false
     let text = ""
-    let want = ""
+    let want: Option<str> = .None
     let k: u64 = 2
     while k < a.len() {
         if a[k] == "--dry" { dry = true } else if a[k] == "--if" && k + 1 < a.len() {
             k += 1
-            want = a[k].clone()
+            want = .Some(a[k].clone())
         } else if a[k] == "-" { text.push("${std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?}\n") } else if a[k].starts_with("@") {
             text.push("${std.sys.Fs.read_text(a[k][1..a[k].len()].clone())?}\n")
         } else if a[k].starts_with("--") { return wrong_usage("do SONG [--dry] [--if REV] EDIT... | @FILE | -") } else { text.push("${a[k]}\n") }
@@ -130,7 +143,7 @@ priv fn edit_by_text(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.s
     if a.len() < 3 || text.trim().is_empty() { return wrong_usage("do SONG [--dry] [--if REV] EDIT... | @FILE | -") }
     let before = opened(a[1])?
     let rev = rev_of(before.home)
-    if want.len() > 0 && want != rev { fail typo("the song is at rev $rev now, not $want. Look again with `vavrik show`; nothing was saved") }
+    if want is .Some(w) { if w != rev { fail typo("the song is at rev $rev now, not `$w`. Look again with `vavrik show`; nothing was saved") } }
     let d = before.clone()
     obey_all(mut d, text.replace("\u{FEFF}", ""))?
     let (_, was_bad) = problems(before)
@@ -138,30 +151,22 @@ priv fn edit_by_text(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.s
     let changes = difference(before, d)
     if !dry { save_song(mut d.home, d.tune)? }
     say(changes)
+    say(guess_line(d.guessed))
     if bad > was_bad { say("problems now:\n$risks") }
     say(if dry { "dry run, nothing saved; still rev $rev\n" } else { "rev ${rev_of(d.home)}\n" })
     0
 }
 
-/// Puts the newest backup back and uses it up.
-priv fn step_back(dir: str) needs { std.sys.Fs } fails { Unreadable, std.sys.IoError } {
-    let newest = ""
-    if std.sys.Fs.exists("$dir/history")? { for f in std.sys.Fs.list("$dir/history")? { if f.name > newest && !f.name.starts_with("undone") { newest = f.name.clone() } } }
-    if newest.is_empty() { fail typo("there is nothing to undo") }
-    let from = "$dir/history/$newest"
-    // What is being undone is kept too, under another name.
-    let to = "$dir/history/undone-$newest"
-    std.sys.Fs.make_dir_all(to)?
-    for f in std.sys.Fs.list(from)? {
-        if std.sys.Fs.exists("$dir/${f.name}")? { let _ = std.sys.Fs.copy_file("$dir/${f.name}", "$to/${f.name}")? }
-        let _ = std.sys.Fs.copy_file("$from/${f.name}", "$dir/${f.name}")?
-    }
-    std.sys.Fs.remove_tree(from)?
+/// The first file in a folder that `new` would write over or that would change the new song, if there is one.
+priv fn song_file(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in ["mix.txt", "lead.txt", "lead.curve", "backing.wav"] { if std.sys.Fs.exists("$dir/$name")? { return name.clone() } }
+    ""
 }
 
 /// Makes an empty song in his current voice.
 priv fn new_song(dir: str, backing: str) needs { std.sys.Fs } fails { Unreadable, std.sys.IoError } {
-    if std.sys.Fs.exists("$dir/mix.txt")? { fail typo("$dir already holds a song") }
+    let there = song_file(dir)?
+    if there.len() > 0 { fail typo("$dir already has $there; choose another folder for the new song") }
     if backing.len() > 0 { let _ = wav_read(std.sys.Fs.read(backing)?)? }
     std.sys.Fs.make_dir_all(dir)?
     if backing.len() > 0 { let _ = std.sys.Fs.copy_file(backing, "$dir/backing.wav")? }

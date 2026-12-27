@@ -111,7 +111,14 @@ priv fn line_named(mut c: Chart, name: str) -> u64 fails { Unreadable } {
     c.lines.len() - 1
 }
 
-priv fn letters_of(w: Vec<str>, from: u64) -> str { joined_words(w, from, w.len()).replace(" ", "").replace("|", "") }
+/// The pattern of a `play` or `rest` line, one letter per sixteenth.
+priv fn pattern_of(w: Vec<str>) -> str fails { Unreadable } {
+    let p = joined_words(w, 3, w.len()).replace(" ", "").replace("|", "")
+    let size = glyphs(p).len()
+    // Every letter of a pattern is one byte.
+    if size == 0 || size % 8 != 0 || size != p.len() { fail typo("band.txt: the pattern `$p` of `${w[0]} ${w[1]} ${w[2]}` has $size letters; it needs 16 to a bar, or 8, such as x...x...x...x...") }
+    p
+}
 
 /// The first pass gathers chords and settings, the second the notes, so lines may come in any order.
 priv fn parse_chart(text: str) -> Chart fails { Unreadable } {
@@ -120,6 +127,7 @@ priv fn parse_chart(text: str) -> Chart fails { Unreadable } {
         let w = words_of(l)
         if w.is_empty() { continue }
         if !among("|bpm|start|chords|set|ride|play|notes|rest|tone|", w[0]) || w.len() < 2 { fail typo("band.txt: cannot read `$l`") }
+        if w[0] == "tone" && w.len() != 4 { fail typo("band.txt: write `tone INSTRUMENT BARS NUMBER`, such as `tone stab 9-16 0.3`, not `$l`") }
         match w[0] {
             "bpm" => c.bpm = decimal(w[1])?
             "start" => c.start = decimal(w[1])?
@@ -162,7 +170,7 @@ priv fn parse_chart(text: str) -> Chart fails { Unreadable } {
         if w.len() < 4 { fail typo("band.txt: `$l` is too short") }
         let (a, b) = bars_of(w[2])?
         match w[0] {
-            "play" => play_pattern(mut c, w[1], a, b, letters_of(w, 3))?
+            "play" => play_pattern(mut c, w[1], a, b, pattern_of(w)?)?
             "notes" => play_notes(mut c, w[1], a, w)?
             "ride" => {
                 let i = line_named(mut c, w[1])?
@@ -175,7 +183,7 @@ priv fn parse_chart(text: str) -> Chart fails { Unreadable } {
     }
     for l in text.lines() {
         let w = words_of(l)
-        if w.len() != 4 || w[0] != "tone" { continue }
+        if w.is_empty() || w[0] != "tone" { continue }
         let (a, b) = bars_of(w[2])?
         let i = line_named(mut c, w[1])?
         let v = decimal(w[3])?
@@ -187,9 +195,9 @@ priv fn parse_chart(text: str) -> Chart fails { Unreadable } {
     // Rests come last, so that they silence whatever was written.
     for l in text.lines() {
         let w = words_of(l)
-        if w.len() < 4 || w[0] != "rest" { continue }
+        if w.is_empty() || w[0] != "rest" { continue }
         let (a, b) = bars_of(w[2])?
-        let p = letters_of(w, 3)
+        let p = pattern_of(w)?
         if w[1] != "all" { let _ = line_named(mut c, w[1])? }
         for i in 0..c.lines.len() {
             if w[1] != "all" && w[1] != c.lines[i].name { continue }
@@ -207,7 +215,6 @@ priv fn parse_chart(text: str) -> Chart fails { Unreadable } {
 
 priv fn play_pattern(mut c: Chart, name: str, a: u64, b: u64, p: str) fails { Unreadable } {
     let i = line_named(mut c, name)?
-    if p.len() % 8 != 0 { fail typo("band.txt: the pattern `$p` of `$name` has ${p.len()} letters; it needs 16 to a bar, or 8") }
     let drum = among(DRUMS, name)
     let step = step_of(c)
     let total = (b - a + 1) * 16

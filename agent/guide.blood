@@ -13,7 +13,7 @@ LOOP
   vavrik check SONG                   everything wrong or risky, without singing
   vavrik song SONG                    sings all: mix.wav, voice.wav, then measures it
   vavrik record SONG                  finished record in SONG/record (needs record.txt and guide.txt; 1-2 minutes)
-  vavrik undo SONG                    back to before the last `do`; again goes further back
+  vavrik undo SONG                    back to before the last `do`, `set` or `measure`; again goes further back
   vavrik new SONG [BACKING.wav]       empty song in his current voice; the backing must be 48 kHz
   vavrik set SONG "throat 16.5" "studio 1" ...      his voice and the music, see SETTINGS
   vavrik band SONG [apart]            his own instruments play SONG/band.txt into band.wav; see `vavrik guide band`
@@ -44,7 +44,7 @@ SETTINGS
   life 0..1             1 for him now: words flow together, pitch moves like muscle, high notes and `e` stay out of 2-5 kHz, where ears hurt
   flesh 0..1            1 for him now: cords, throat and tongue act on each other, no headset distortion or frog flutter, and he leans on the notes that matter
   flow 0..1             1 for him now: sounds run into each other at the pace of a singing mouth, and `n`, `m`, `r` leave no holes
-  backing FILE.wav      other music, 48 kHz; the old file stays
+  backing FILE.wav      other music, 48 kHz; a file in the song folder is used where it is, others are copied in; the old file stays
   offset SECONDS        where the score's second 0 falls in the music     length SECONDS
   gentle 0..1   clear 0..1   studio 0..1   throat 12..20
   remove level|length|gentle|clear       remove track NAME

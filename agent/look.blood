@@ -102,6 +102,8 @@ priv fn phrases_text(d: Desk) -> str {
     o
 }
 
+priv fn sung_by(e: Entry) -> str { match e.what { .Note(n) => n.sounds.clone(), _ => "" } }
+
 /// What is different between two states: - gone, + new, and for a changed line both.
 priv fn difference(a: Desk, b: Desk) -> str {
     let o = ""
@@ -115,13 +117,22 @@ priv fn difference(a: Desk, b: Desk) -> str {
         let was = spans(p)
         let now = spans(q)
         let old: Map<u64, str> = Map.new()
-        for e in p.entries { old.insert(e.id, entry_line(p, was, e, a.home.offset)) }
+        let sung: Map<u64, str> = Map.new()
+        for e in p.entries {
+            old.insert(e.id, entry_line(p, was, e, a.home.offset))
+            sung.insert(e.id, sung_by(e))
+        }
         let kept: Map<u64, bool> = Map.new()
         for e in q.entries {
             kept.insert(e.id, true)
             let l = entry_line(q, now, e, b.home.offset)
             let before = old.get_cloned(e.id) ?? ""
-            if l == before { continue }
+            // The same spelling can be sung in another way, such as with another stress.
+            if l == before {
+                let said = sung.get_cloned(e.id) ?? ""
+                if said != sung_by(e) { some.push("+ $l  now ${sung_by(e)}, was $said\n") }
+                continue
+            }
             if before.len() > 0 { some.push("- $before\n") }
             some.push("+ $l\n")
         }
@@ -130,6 +141,33 @@ priv fn difference(a: Desk, b: Desk) -> str {
     }
     if o.is_empty() { "nothing changed\n" } else { o }
 }
+
+/// What the singer himself would refuse, unless it stands at a note `problems` already names; and the guessed words.
+priv fn strict_look(d: Desk) -> (str, Vec<str>) {
+    let o = ""
+    let guessed: Vec<str> = []
+    for i in 0..d.tune.pages.len() {
+        let p: view Page = d.tune.pages[i]
+        try {
+            for g in parse_score(d.home.disks[i].score)?.guessed { if !guessed.contains(g) { guessed.push(g.clone()) } }
+        } catch { Unreadable { why } => if !already_told(d, i, why) { o.push("cannot   ${p.name} $why\n") } }
+    }
+    (o, guessed)
+}
+
+/// Whether the line a refusal names holds a note that is listed as wrong anyway.
+priv fn already_told(d: Desk, track: u64, why: str) -> bool {
+    let p: view Page = d.tune.pages[track]
+    let all = spans(p)
+    for i in 0..all.len() {
+        let line = d.home.disks[track].lines.get_cloned(all[i].id) ?? continue
+        if why.starts_with("line ${line + 1}:") { return wrong_with(p, all, i).len() > 0 }
+    }
+    false
+}
+
+/// One line for the words whose sounds were a guess.
+priv fn guess_line(words: Vec<str>) -> str { if words.is_empty() { "" } else { "guessed  ${std.text.join(words, ", ")}\n" } }
 
 /// Everything wrong or risky, found without singing. `bad` counts what he cannot sing at all.
 priv fn problems(d: Desk) -> (str, u64) {

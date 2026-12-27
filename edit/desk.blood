@@ -13,6 +13,8 @@ pub struct Desk {
     at: f64 = 0.0,
     words: str = "",
     fix: str = "",
+    /// Words typed so far whose sounds were a guess, with those sounds.
+    guessed: Vec<str> = [],
     say: str = "",
     bad: bool = false
 }
@@ -112,7 +114,8 @@ priv fn set_words(mut d: Desk) -> bool {
         d.fix = "Type a syllable, or - to hold the note before."
         return false
     }
-    let got = typed(d.words, on.len())
+    // One Russian vowel and one English word are both written `i`.
+    let got = typed(if on.len() == 1 && d.words.trim() == "i" && in_english(d) { "I" } else { d.words }, on.len())
     if got.len() != on.len() {
         let many = if got.len() == 1 { "1 syllable" } else { "${got.len()} syllables" }
         d.fix = if on.len() == 1 { "That is $many. Pick more notes for it, or split this one." } else { "That is $many, but ${on.len()} notes are picked." }
@@ -124,9 +127,8 @@ priv fn set_words(mut d: Desk) -> bool {
     for i in 0..on.len() {
         if p.entries[on[i].k].what is .Note(n) {
             let m = n.clone()
-            if m.label != got[i].label || m.sounds != got[i].sounds {
-                if m.label != got[i].label { differs = true }
-            }
+            if m.label != got[i].label || m.sounds != got[i].sounds { differs = true }
+            if got[i].guess.len() > 0 && !d.guessed.contains(got[i].guess) { d.guessed.push(got[i].guess.clone()) }
             put_words(mut m, got[i])
             if wrong.is_empty() { wrong = m.wrong.clone() }
             p.entries[on[i].k].what = .Note(m)
@@ -136,6 +138,23 @@ priv fn set_words(mut d: Desk) -> bool {
     fill_words(mut d)
     d.fix = wrong
     d.fix.is_empty()
+}
+
+/// Whether most of the other notes of this track are sung in English.
+priv fn in_english(d: Desk) -> bool {
+    let yes: u64 = 0
+    let all: u64 = 0
+    for e in d.tune.pages[d.active].entries {
+        if d.picked.contains(e.id) { continue }
+        if e.what is .Note(n) {
+            if n.held { continue }
+            all += 1
+            let upper = !n.sounds.is_empty()
+            for c in n.sounds.chars() { if !(c >= 65 && c <= 90) && c != 32 { upper = false } }
+            if upper { yes += 1 }
+        }
+    }
+    yes * 2 > all
 }
 
 priv fn add_note(mut d: Desk, when: f64, midi: Option<f64>) -> bool {

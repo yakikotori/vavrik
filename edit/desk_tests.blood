@@ -68,3 +68,59 @@ test "a new note finds its place, but not on top of another" {
         assert !add_note(mut d, s[0].at + 0.1, .Some(70.0)) && spans(d.tune.pages[0]).len() == n + 1
     } }
 }
+
+/// A song of written lines, opened.
+priv fn song_of(score: str) -> Desk needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    std.sys.Fs.make_dir_all("/song")?
+    std.sys.Fs.write_atomic("/song/mix.txt", "track lead m 0 0\n")?
+    std.sys.Fs.write_atomic("/song/lead.txt", score)?
+    open_desk("/song")?
+}
+
+test "a new pronunciation counts even if the spelling looks the same" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        let d = song_of("tempo 60\nA2 0.4 a\nA2 0.4 a\n")?
+        obey_all(mut d, "word 0.3-1.1 вода")?
+        assert d.guessed.len() == 1 && d.guessed[0].contains("v o d @")
+        obey_all(mut d, "word 0.3-1.1 вод+а")?
+        save_song(mut d.home, d.tune)?
+        let text = std.sys.Fs.read_text("/song/lead.txt")?
+        assert text.contains("v a % \"во\"") && text.contains("d a % \"да\"")
+    } }
+}
+
+test "a new word keeps the comment somebody wrote" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        let d = song_of("tempo 60\nA2 0.4 L AA % breathe here\nA2 0.4 L AA % \"la\"\n")?
+        obey_all(mut d, "word 0.4 frog\nword 0.8 frog\nsplit 0.4")?
+        save_song(mut d.home, d.tune)?
+        let text = std.sys.Fs.read_text("/song/lead.txt")?
+        assert text.contains("F R AA % breathe here") && text.contains("F R AA G % \"frog\"")
+        let _ = text.find_from("breathe here", text.find("breathe here")? + 1) catch { _ => return }
+        assert false
+    } }
+}
+
+test "a lone i is English only among English notes" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        let d = song_of("tempo 60\nA2 0.4 L AH V\nA2 0.4 L AH V\n")?
+        obey_all(mut d, "word 0.4 i")?
+        assert notes_text(d, 0.0, 0.5).contains(" I ")
+        let r = song_of("tempo 60\nA2 0.4 l' u\nA2 0.4 b' i t'\n")?
+        obey_all(mut r, "word 0.4 i")?
+        if r.tune.pages[0].entries[1].what is .Note(n) { assert n.sounds == "i" } else { assert false }
+    } }
+}
+
+test "a passage sings the note it starts inside, and the one a held note continues" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        let d = song_of("tempo 60\nR 0.7\nA2 3 L AA\nB2 1 -\nC3 1 M AY\n")?
+        for from in [3.0f64, 4.3] {
+            std.sys.Fs.make_dir_all("/out")?
+            std.sys.Fs.write_atomic("/out/lead.curve", "0 40\n1 40\n")?
+            let (zero, _) = write_bit(d.home, d.tune, from, 6.0, "/out")?
+            let s = load_song("/out", "lead")?
+            assert s.notes.len() == 3 && (s.notes[0].at + zero - 1.05).abs() < 0.0001 && s.curve.is_empty()
+        }
+    } }
+}

@@ -20,7 +20,9 @@ pub struct Note {
     /// From -1, mumbled, to 1, strained.
     push: f64 = 0.0,
     /// His voice breaks at the start of the note.
-    crack: f64 = 0.0
+    crack: f64 = 0.0,
+    /// Known to begin a new word. False when the score does not tell.
+    starts: bool = false
 }
 
 /// Root is a pitch class, 0 is C.
@@ -54,30 +56,49 @@ pub struct Song {
     swing: f64,
     knocks: Vec<Knock>,
     breaths: Vec<Breath>,
-    /// Lyric words whose pronunciation was a guess.
+    /// Words whose pronunciation was a guess, each with the sounds it got.
     guessed: Vec<str>
 }
 
-/// Lines of `seconds midi`.
+/// Lines of `seconds midi`, in order of time. Of several lines for one moment the last counts,
+/// and a single pitch is held.
 priv fn read_curve(text: str) -> Vec<Point> fails { Unreadable } {
     let out: Vec<Point> = []
+    let nth: u64 = 0
     for l in text.lines() {
+        nth += 1
         let w = std.text.split_whitespace(l)
         if w.is_empty() { continue }
-        if w.len() != 2 { fail Unreadable { why: "the pitch curve must have two numbers per line" } }
-        out.push(Point { t: decimal(w[0])?, v: decimal(w[1])? })
+        if w.len() != 2 { fail Unreadable { why: "line $nth of the pitch curve must have two numbers, seconds and pitch" } }
+        let p = Point { t: decimal(w[0])?, v: decimal(w[1])? }
+        if out.len() > 0 {
+            let last = out.len() - 1
+            if p.t < out[last].t { fail Unreadable { why: "line $nth of the pitch curve goes back in time, to ${w[0]}; put its lines in order" } }
+            if p.t == out[last].t {
+                out[last] = p
+                continue
+            }
+        }
+        out.push(p)
     }
+    if out.len() == 1 { out.push(Point { t: out[0].t + 1.0, v: out[0].v }) }
     out
 }
 
+/// The one way every file and command reads a number: `nan` and `inf` are not numbers here.
 priv fn decimal(s: str) -> f64 fails { Unreadable } {
-    std.num.parse_f64(s) catch { _ => fail Unreadable { why: "`$s` is not a number" } }
+    let x = std.num.parse_f64(s) catch { _ => fail Unreadable { why: "`$s` is not a number" } }
+    if !x.is_finite() { fail Unreadable { why: "`$s` is not a number" } }
+    x
 }
 
 /// A number, or a fraction such as 1/3.
 priv fn number(s: str) -> f64 fails { Unreadable } {
     let p = std.text.split(s, "/")
-    if p.len() == 2 { decimal(p[0])? / decimal(p[1])? } else { decimal(s)? }
+    if p.len() != 2 { return decimal(s)? }
+    let x = decimal(p[0])? / decimal(p[1])?
+    if !x.is_finite() { fail Unreadable { why: "`$s` is not a number" } }
+    x
 }
 
 /// Scientific pitch such as C#4, as a MIDI number.
@@ -101,9 +122,11 @@ priv fn parse_score(source: str) -> Song fails { Unreadable } {
         notes: [], chords: [], beat: 0.6, start, end: start, curve: [], swing: 0.61, knocks: [], breaths: [], guessed: []
     }
     let key = 0.0
-    let words: Vec<Vec<str>> = []
+    let words = Reading { syllables: [], starts: [], guessed: [] }
     let sung: u64 = 0
     let nth: u64 = 0
+    // The spelling remembered beside each note, if its sounds are written out.
+    let spelled: Vec<str> = []
     for raw in source.lines() {
         nth += 1
         let line = std.text.split(raw, "%")[0].trim().clone()
@@ -112,26 +135,91 @@ priv fn parse_score(source: str) -> Song fails { Unreadable } {
         try { read_line(mut song, mut key, mut words, mut sung, w)? } catch {
             Unreadable { why } => fail Unreadable { why: "line $nth: $why in \"$line\"" }
         }
+        if song.notes.len() > spelled.len() { spelled.push(if sounded(w) { quoted(comment_of(raw)) } else { "" }) }
     }
-    if sung < words.len() { fail Unreadable { why: "${words.len() - sung} syllables of the last lyrics have no note" } }
+    if sung < words.syllables.len() { fail Unreadable { why: "${words.syllables.len() - sung} syllables of the last lyrics have no note" } }
     if song.notes.is_empty() { fail Unreadable { why: "the score has no notes" } }
+    find_words(mut song, spelled)
     song
 }
 
-priv fn read_line(mut song: Song, mut key: f64, mut words: Vec<Vec<str>>, mut sung: u64, w: Vec<str>) fails { Unreadable } {
+/// Whether a line of a note has sounds of its own.
+priv fn sounded(w: Vec<str>) -> bool {
+    for i in 2..w.len() { if !w[i].contains("=") { return true } }
+    false
+}
+
+priv fn sounds_of(n: Note) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in n.onset { out.push(s.name.clone()) }
+    if n.vowel is .Some(v) { out.push(v.name.clone()) }
+    for s in n.coda { out.push(s.name.clone()) }
+    out
+}
+
+/// A syllable with a remembered spelling, and what a held note after it adds.
+priv struct Spelled { note: u64, label: str, sounds: Vec<str> }
+
+/// Finds the words among notes whose sounds are written out: neighbours whose spellings, put together,
+/// read as exactly the sounds they have.
+priv fn find_words(mut song: Song, spelled: Vec<str>) {
+    let all: Vec<Spelled> = []
+    for i in 0..song.notes.len() {
+        let sounds = sounds_of(song.notes[i])
+        if song.notes[i].vowel.is_none() && all.len() > 0 {
+            for s in sounds { all[all.len() - 1].sounds.push(s.clone()) }
+        } else { all.push(Spelled { note: i, label: spelled[i].clone(), sounds }) }
+    }
+    let k: u64 = 0
+    while k < all.len() {
+        let (size, guess) = word_at(all, k)
+        if size > 0 { song.notes[all[k].note].starts = true }
+        if guess.len() > 0 { song.guessed.push(guess) }
+        k += std.num.max(size, 1)
+    }
+}
+
+/// How many syllables the word that begins here has, 0 if it cannot be told, and its sounds if they were a guess.
+/// The longest word wins, unless he does not know it and every piece also reads as a word of its own.
+priv fn word_at(all: Vec<Spelled>, k: u64) -> (u64, str) {
+    let word = ""
+    let whole = ""
+    let size: u64 = 0
+    let apart = true
+    for n in 1..9u64 {
+        if k + n > all.len() || all[k + n - 1].label.is_empty() { break }
+        let label = all[k + n - 1].label.clone()
+        word.push(label)
+        let r = read_text(script(word), word) catch { _ => break }
+        apart = apart && reads_as(label, all[k + n - 1].sounds)
+        if r.syllables.len() != n { continue }
+        let same = true
+        for i in 0..n { if r.starts[i] != (i == 0) || r.syllables[i] != all[k + i].sounds { same = false } }
+        if !same || (n > 1 && apart && r.guessed.len() > 0) { continue }
+        size = n
+        whole = word.clone()
+    }
+    (size, if size > 0 { guess_of(script(whole), whole) } else { "" })
+}
+
+priv fn reads_as(word: str, sounds: Vec<str>) -> bool {
+    let r = read_text(script(word), word) catch { _ => return false }
+    r.syllables.len() == 1 && r.syllables[0] == sounds
+}
+
+priv fn read_line(mut song: Song, mut key: f64, mut words: Reading, mut sung: u64, w: Vec<str>) fails { Unreadable } {
     let at = song.end
     let head: view str = w[0]
     if head == "lyrics" {
-        if sung < words.len() { fail Unreadable { why: "${words.len() - sung} syllables of the last lyrics have no note" } }
+        if sung < words.syllables.len() { fail Unreadable { why: "${words.syllables.len() - sung} syllables of the last lyrics have no note" } }
         let text = ""
         for i in 2..std.num.max(w.len(), 2) {
             text.push(w[i])
             text.push(" ")
         }
-        let r = read_text(if w.len() > 1 { w[1].clone() } else { "" }, text)?
-        words = r.syllables.clone()
+        words = read_text(if w.len() > 1 { w[1].clone() } else { "" }, text)?
         sung = 0
-        for g in r.guessed { song.guessed.push(g.clone()) }
+        for g in words.guessed { song.guessed.push(guess_of(w[1], g)) }
         return
     }
     if w.len() < 2 { fail Unreadable { why: "expected something after `$head`" } }
@@ -175,16 +263,13 @@ priv fn read_line(mut song: Song, mut key: f64, mut words: Vec<Vec<str>>, mut su
     if head == "R" { return }
     let n = Note { at, len, midi: key + pitch(head)?, onset: [], vowel: .None, coda: [] }
     let held = false
-    let own = false
     let given: Vec<str> = []
-    for i in 2..w.len() {
-        if !w[i].contains("=") { own = true }
-        given.push(w[i].clone())
-    }
+    for i in 2..w.len() { given.push(w[i].clone()) }
     // A note with no sounds of its own takes the next syllable of the lyrics.
-    if !own {
-        if sung >= words.len() { fail Unreadable { why: "no lyrics left for this note" } }
-        for x in words[sung] { given.push(x.clone()) }
+    if !sounded(w) {
+        if sung >= words.syllables.len() { fail Unreadable { why: "no lyrics left for this note" } }
+        for x in words.syllables[sung] { given.push(x.clone()) }
+        n.starts = words.starts[sung]
         sung += 1
     }
     for g in given {

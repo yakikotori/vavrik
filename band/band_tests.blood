@@ -20,7 +20,7 @@ test "a rest silences only its steps" {
 }
 
 test "mistakes in band.txt are refused" {
-    for bad in ["bpm 120\nplay kick 1 x..\n", "bpm 120\nplay flute 1 x.......\n", "bpm 120\nplay bass 1 1.......\n", "bpm 120\nchords 1 H\n", "bpm 120\nplay kick 1 1.......\n", "play kick 1 x.......\n", "bpm 120\nnotes lead 1 A4\n", "bpm 120\nset keys loud\n"] {
+    for bad in ["bpm 120\nplay kick 1 x..\n", "bpm 120\nplay flute 1 x.......\n", "bpm 120\nplay bass 1 1.......\n", "bpm 120\nchords 1 H\n", "bpm 120\nplay kick 1 1.......\n", "play kick 1 x.......\n", "bpm 120\nnotes lead 1 A4\n", "bpm 120\nset keys loud\n", "bpm 120\nplay kick 1 |\n", "bpm 120\nplay kick 1 x.......\nrest all 1 |\n", "bpm 120\nplay kick 1 x.......\nrest all 1 xxx\n", "bpm 120\nplay kick 1 x.......\ntone kick 1\n", "bpm 120\nplay kick 1 é......\n"] {
         let refused = false
         let _ = parse_chart(bad) catch { _ => {
             refused = true

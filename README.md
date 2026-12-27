@@ -54,7 +54,7 @@ Edits rewrite only the lines they change and keep the old files in the song's `h
   - `flow 1`: sounds run into each other at the pace of a singing mouth.
   - `round`, `gentle` and `clear` are usually left out.
 - `NAME.txt` and `NAME.curve` for each track: the score, and the pitch he follows if there is one.
-- `record.txt`: how `vavrik record` mixes. `bpm`; then `all` for the whole song, `each` for every verse, `verse N` for one. `over` is how many dB his words lie over the music (6 to 8 works well), `body` the most his low part may; `wide` doubles, `third` harmony, `low` octave below, `plate`, `hall`, `echo`; `match` how far his tone is pulled to a reference (keep it low), `warm`, `air`, `hp`, `gain`.
+- `record.txt`: how `vavrik record` mixes. `bpm`; then `all` for the whole song, `each` for every verse, `verse N` for one. `over` is how many dB his words lie over the music (6 to 8 works well), `body` the most his low part may; `wide` doubles, `third` harmony, `low` octave below, `plate`, `hall`, `echo`; `match` how far his tone is pulled to a reference (keep it low), `warm`, `air`, `hp`, `gain`. `match`, `warm`, `air`, `hp`, `gain`, `high`, `duck`, `trim` and `echo_beats` go after `all`, the others after `each` or `verse N`. `third` needs the key in `harmony.txt`.
 - `guide.txt`: written by `vavrik measure` from a reference singer's track: when each syllable starts and ends, its verse, its loudness, and the overall tone. No sound is taken from it.
 - `harmony.txt`: `SECONDS KEY` lines, 0 for C up to 11 for B.
 

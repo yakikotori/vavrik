@@ -77,7 +77,7 @@ priv fn add_seg(mut v: Vec<Seg>, voice: Voice, s: Sound, t0: f64, t1: f64, loud:
         let hush = std.f64.pow(10.0, 0.05 * hushed(s.name) * voice.flesh)
         p.noise *= hush
         // An `h` is made at the cords, not in a gap of the mouth.
-        if s.name == "HH" { p.breath *= hush }
+        if among("|HH|h_|", s.name) { p.breath *= hush }
     }
     // Singers hardly get quieter on `n`, `m` and `r`; his words had a hole at each one.
     if p.kind == Kind.Nasal { p.voice *= 1.0 + 0.5 * voice.flow }

@@ -11,8 +11,8 @@ pub struct Disk {
 
 pub struct Home {
     dir: str, mix: str, disks: Vec<Disk>,
-    /// This session has made its backup.
-    kept: bool,
+    /// The folder of this session's backup, or nothing before the first save.
+    kept: str,
     /// Where second 0 of the lead falls in the recording.
     offset: f64,
     backing: str,
@@ -43,7 +43,7 @@ priv fn open_song(dir: str) -> (Home, Tune) needs { std.sys.Fs } fails { Unreada
     let mix = text_in(dir, "mix.txt")?
     let m = parse_mix(mix)?
     let backing = if m.backing.is_empty() { "" } else { plain_name(m.backing)? }
-    let home = Home { dir: dir.clone(), mix, disks: [], kept: false, offset: m.offset, backing, next_id: 1 }
+    let home = Home { dir: dir.clone(), mix, disks: [], kept: "", offset: m.offset, backing, next_id: 1 }
     let tune = Tune { rev: 0, backed: m.backing.len() > 0, backing: to_db(m.backing_gain), round: m.round ?? 0.0, pages: [] }
     for t in m.tracks {
         let disk = read_disk(dir, plain_name(t.name)?)?
@@ -108,7 +108,7 @@ priv fn with_round(mix: str, round: f64) -> str {
     o
 }
 
-/// Writes only the files that changed, after keeping the old ones once per session.
+/// Writes only the files that changed, after keeping what they held before this session.
 priv fn save_song(mut home: Home, tune: Tune) needs { std.sys.Fs, std.sys.Clock } fails { Unreadable } {
     let dir = home.dir.clone()
     if text_in(dir, "mix.txt")? != home.mix { fail changed_elsewhere("mix.txt") }
@@ -123,16 +123,24 @@ priv fn save_song(mut home: Home, tune: Tune) needs { std.sys.Fs, std.sys.Clock 
         if d.scores[i] != home.disks[i].score { todo.push(("${tune.pages[i].name}.txt", d.scores[i].clone())) }
         if d.curves[i] != home.disks[i].curve_text { todo.push(("${tune.pages[i].name}.curve", d.curves[i].clone())) }
     }
-    if todo.len() > 0 && !home.kept {
-        try { keep_old(dir)? } catch { _ => fail Unreadable { why: "Nothing was saved, because the backup failed." } }
-        home.kept = true
+    // What cannot be read back must not reach the disk.
+    let _ = parse_mix(d.mix)?
+    let curves: Vec<Vec<Point>> = []
+    for c in d.curves { curves.push(read_curve(c)?) }
+    if todo.len() > 0 {
+        let names: Vec<str> = []
+        for (name, _) in todo { names.push(name.clone()) }
+        try {
+            if home.kept.is_empty() { home.kept = new_backup(dir)? }
+            keep_old(dir, home.kept, names)?
+        } catch { _ => fail Unreadable { why: "Nothing was saved, because the backup failed." } }
     }
     for (name, text) in todo { std.sys.Fs.write_atomic("$dir/$name", text) catch { _ => fail Unreadable { why: "Could not save $name." } } }
     home.mix = d.mix.clone()
     for i in 0..tune.pages.len() {
         let lines: Map<u64, i64> = Map.new()
         for k in 0..tune.pages[i].entries.len() { lines.insert(tune.pages[i].entries[k].id, d.placed[i][k]) }
-        home.disks[i] = Disk { score: d.scores[i].clone(), curve: read_curve(d.curves[i])?, curve_text: d.curves[i].clone(), lines }
+        home.disks[i] = Disk { score: d.scores[i].clone(), curve: curves[i].clone(), curve_text: d.curves[i].clone(), lines }
     }
 }
 
@@ -140,16 +148,83 @@ priv fn changed_elsewhere(name: str) -> Unreadable {
     Unreadable { why: "$name was changed by something else since you opened the song. Open it again to get that version; your edits here are not in it." }
 }
 
-priv fn keep_old(dir: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+/// Lists the files a backup is for, one per line. A name without a file in the backup did not exist before.
+priv const WRITTEN: str = ".written"
+
+/// Makes an empty folder in the history, named after the time.
+priv fn new_backup(dir: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let name = "$dir/history/${std.time.format_civil(std.time.at_offset(std.sys.Clock.wall(), 0), "%Y-%m-%d_%H-%M-%S")}"
     let to = name.clone()
     let again: u64 = 1
-    while std.sys.Fs.exists(to)? {
+    while std.sys.Fs.exists(to)? || std.sys.Fs.exists(to.replace("/history/", "/history/undone-"))? {
         again += 1
         to = "$name-${if again < 10 { "0" } else { "" }}$again"
     }
     std.sys.Fs.make_dir_all(to)?
-    for f in std.sys.Fs.list(dir)? { if f.name.ends_with(".txt") || f.name.ends_with(".curve") { let _ = std.sys.Fs.copy_file("$dir/${f.name}", "$to/${f.name}")? } }
+    std.sys.Fs.write_atomic("$to/$WRITTEN", "")?
+    to
+}
+
+/// Puts files that are about to be written into a backup, each only the first time.
+priv fn keep_old(dir: str, to: str, names: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let list = std.sys.Fs.read_text("$to/$WRITTEN")?
+    let had = list.lines()
+    for name in names {
+        if had.contains(name) { continue }
+        if std.sys.Fs.exists("$dir/$name")? { let _ = std.sys.Fs.copy_file("$dir/$name", "$to/$name")? }
+        list.push("$name\n")
+    }
+    std.sys.Fs.write_atomic("$to/$WRITTEN", list)?
+}
+
+/// The files a backup puts back. Backups made before the list existed hold the whole song; of those only
+/// what commands write comes back, never a file written by hand.
+priv fn files_of(from: str) -> Vec<str> needs { std.sys.Fs } fails { Unreadable, std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    if std.sys.Fs.exists("$from/$WRITTEN")? {
+        for l in std.sys.Fs.read_text("$from/$WRITTEN")?.lines() { if l.len() > 0 { out.push(plain_name(l)?) } }
+        return out
+    }
+    let known: Vec<str> = ["mix.txt", "guide.txt"]
+    if std.sys.Fs.exists("$from/mix.txt")? {
+        for l in std.sys.Fs.read_text("$from/mix.txt")?.lines() {
+            let w = words_of(l)
+            if w.len() < 2 || w[0] != "track" || among("|band|record|harmony|", w[1]) { continue }
+            known.push("${w[1]}.txt")
+            known.push("${w[1]}.curve")
+        }
+    }
+    for f in std.sys.Fs.list(from)? { if known.contains(f.name) { out.push(f.name.clone()) } }
+    out
+}
+
+/// Puts the newest backup back and uses it up. Returns what happened to each file, one per line.
+priv fn step_back(dir: str) -> str needs { std.sys.Fs } fails { Unreadable, std.sys.IoError, std.Malformed } {
+    let newest = ""
+    if std.sys.Fs.exists("$dir/history")? { for f in std.sys.Fs.list("$dir/history")? { if f.name > newest && !f.name.starts_with("undone") { newest = f.name.clone() } } }
+    if newest.is_empty() { fail Unreadable { why: "there is nothing to undo" } }
+    let from = "$dir/history/$newest"
+    let names = files_of(from)?
+    // What is being undone is kept too, under another name, and so is what the backup holds but does not put back.
+    let to = "$dir/history/undone-$newest"
+    std.sys.Fs.make_dir_all(to)?
+    for f in std.sys.Fs.list(from)? { if !names.contains(f.name) { let _ = std.sys.Fs.copy_file("$from/${f.name}", "$to/${f.name}")? } }
+    let told = ""
+    for name in names {
+        let there = std.sys.Fs.exists("$dir/$name")?
+        let before = std.sys.Fs.exists("$from/$name")?
+        if there && before { if std.sys.Fs.read("$dir/$name")? == std.sys.Fs.read("$from/$name")? { continue } }
+        if there { let _ = std.sys.Fs.copy_file("$dir/$name", "$to/$name")? }
+        if before {
+            let _ = std.sys.Fs.copy_file("$from/$name", "$dir/$name")?
+            told.push("restored $name\n")
+        } else if there {
+            std.sys.Fs.remove("$dir/$name")?
+            told.push("took away $name, which was not there before; it is in history/undone-$newest\n")
+        }
+    }
+    std.sys.Fs.remove_tree(from)?
+    if told.is_empty() { "the last change left nothing to put back; `undo` again goes further back\n" } else { told }
 }
 
 /// Puts what lies between two moments into a folder of its own. Returns the moment its sound begins.
@@ -160,7 +235,14 @@ priv fn write_bit(home: Home, tune: Tune, from: f64, to: f64, dir: str) -> (f64,
     let bar = 2.0 * first.beat
     let latest = 0.0
     for t in m.tracks { latest = most(latest, t.late) }
-    let zero = most(floor((from - latest - first.start) / bar) * bar, 0.0)
+    // A note that is already sounding when the passage starts is sung from its beginning.
+    let begin = from
+    for i in 0..tune.pages.len() {
+        let late = tune.pages[i].late
+        let sheet = read_sheet(d.scores[i])
+        if first_in(sheet, from - late, to - late) is .Some(k) { begin = least(begin, sheet.entries[k].at + late) }
+    }
+    let zero = most(floor((begin - latest - first.start) / bar) * bar, 0.0)
     std.sys.Fs.make_dir_all(dir)?
     let used: Vec<str> = []
     for i in 0..tune.pages.len() {
@@ -168,7 +250,8 @@ priv fn write_bit(home: Home, tune: Tune, from: f64, to: f64, dir: str) -> (f64,
         let name = tune.pages[i].name.clone()
         if cut_piece(d.scores[i], read_curve(d.curves[i])?, zero, from - late, to - late) is .Some(p) {
             std.sys.write_text("$dir/$name.txt", p.score)?
-            if p.curve.len() > 0 { std.sys.write_text("$dir/$name.curve", curve_text(p.curve))? }
+            // The folder may still hold the pitch of the passage before.
+            if p.curve.len() > 0 { std.sys.write_text("$dir/$name.curve", curve_text(p.curve))? } else { std.sys.Fs.remove_tree("$dir/$name.curve")? }
             used.push(name)
         }
     }

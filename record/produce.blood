@@ -20,7 +20,9 @@ pub struct Stems { lead: Vec<Pair>, left: Vec<Pair>, right: Vec<Pair>, third: Ve
 
 pub struct Record { voice: Stereo, music: Stereo, mix: Stereo, notes: str }
 
-priv const WISHES: str = "|match|warm|hp|air|gain|high|duck|trim|echo_beats|over|body|wide|third|low|plate|hall|echo|"
+/// What is set for the whole song, after `all`, and what for its verses, after `each` or `verse N`.
+priv const SONG_WISHES: str = "|match|warm|hp|air|gain|high|duck|trim|echo_beats|"
+priv const VERSE_WISHES: str = "|over|body|wide|third|low|plate|hall|echo|"
 
 priv fn parse_guide(text: str) -> Guide fails { Unreadable } {
     let g = Guide { start: 0.0, tone: [], all: [] }
@@ -48,8 +50,11 @@ priv fn parse_wishes(text: str) -> Wishes fails { Unreadable } {
         if !among("|all|each|verse|", w[0]) || w.len() < from || (w.len() - from) % 2 != 0 { fail Unreadable { why: "record.txt: cannot read `$l`" } }
         let m: Map<str, f64> = Map.new()
         for k in 0..(w.len() - from) / 2 {
-            if !among(WISHES, w[from + 2 * k]) { fail Unreadable { why: "record.txt: there is no `${w[from + 2 * k]}`" } }
-            m.insert(w[from + 2 * k].clone(), decimal(w[from + 2 * k + 1])?)
+            let name = w[from + 2 * k].clone()
+            let (here, there, other) = if w[0] == "all" { (SONG_WISHES, VERSE_WISHES, "each` or `verse N") } else { (VERSE_WISHES, SONG_WISHES, "all") }
+            if among(there, name) { fail Unreadable { why: "record.txt: `$name` belongs after `$other`, not after `${w[0]}`" } }
+            if !among(here, name) { fail Unreadable { why: "record.txt: there is no `$name`" } }
+            m.insert(name, decimal(w[from + 2 * k + 1])?)
         }
         if w[0] == "all" { o.all = m } else if w[0] == "each" { o.each = m } else { o.verses.insert(decimal(w[1])?.to_u64(), m) }
     }
@@ -57,6 +62,12 @@ priv fn parse_wishes(text: str) -> Wishes fails { Unreadable } {
 }
 
 pub fn Wishes.song(w: Wishes, name: str, plain: f64) -> f64 { w.all.get_cloned(name) ?? plain }
+/// Whether any verse asks for some of it.
+pub fn Wishes.wants(w: Wishes, name: str) -> bool {
+    if (w.each.get_cloned(name) ?? 0.0) > 0.0 { return true }
+    for m in w.verses.values() { if (m.get_cloned(name) ?? 0.0) > 0.0 { return true } }
+    false
+}
 pub fn Wishes.verse(w: Wishes, n: u64, name: str, plain: f64) -> f64 {
     if w.verses.get_cloned(n) is .Some(m) { if m.get_cloned(name) is .Some(v) { return v } }
     w.each.get_cloned(name) ?? plain
@@ -162,15 +173,20 @@ priv fn ready(part: Part, stems: Stems, n: u64, g: Guide, w: Wishes, pitch: Vec<
     x = warmed(x)
     x = calmed(x, 2300.0, 5200.0, 76.0, 1.0)
     x = calmed(x, 5800.0, 10500.0, 86.0, 0.85)
+    // The band above fades out where a sharp `s` still stings.
+    x = calmed(x, 10500.0, 17000.0, 86.0, 0.85)
     x = eased(smooth_rings(x), pitch, w.song("high", 2.0))
     match part {
-        .Left => calmed(filtered(x, .High, 2, 180.0, 0.0), 4500.0, 12000.0, 55.0, 1.0)
-        .Right => calmed(filtered(x, .High, 2, 180.0, 0.0), 4500.0, 12000.0, 55.0, 1.0)
+        .Left => beside(x)
+        .Right => beside(x)
         .Third => filtered(x, .High, 2, 220.0, 0.0)
         .Low => filtered(x, .Low, 2, 5000.0, 0.0)
         _ => x
     }
 }
+
+/// A double stands beside the lead: no body, and hardly a hiss of its own.
+priv fn beside(x: Stereo) -> Stereo { calmed(calmed(filtered(x, .High, 2, 180.0, 0.0), 4500.0, 12000.0, 55.0, 1.0), 11000.0, 17000.0, 55.0, 1.0) }
 
 priv fn add_scaled(mut y: Stereo, x: Stereo, left: f64, right: f64, g: |u64| -> f64) {
     for i in 0..y.len() {
@@ -199,6 +215,23 @@ priv fn riding(v: Vec<Verse>, w: Wishes, name: str, n: u64) -> Vec<f32> {
             let t = i.to_f64() / RATE
             o[i] = most(o[i].to_f64(), k * clamp(least((t - s.a + 0.15) / 0.12, (s.z + 0.25 - t) / 0.12) + 0.5, 0.0, 1.0)).to_f32()
         }
+    }
+    o
+}
+
+/// How far below the loudest verse the music may fall and still set his loudness, in dB. He does not vanish with it.
+priv const HUSH: f64 = 15.0
+
+/// A line that keeps one value for each verse and moves between them; verses that touch meet in a short slope.
+priv fn stepped_line(v: Vec<Verse>, values: Vec<f64>) -> Vec<Point> {
+    let o: Vec<Point> = []
+    for i in 0..v.len() {
+        let from = v[i].a - 0.1
+        let to = v[i].z + 0.1
+        if i > 0 && from - o[o.len() - 1].t < 0.1 { from = (v[i - 1].z + v[i].a) / 2.0 + 0.05 }
+        if i + 1 < v.len() && v[i + 1].a - 0.1 - to < 0.1 { to = (v[i].z + v[i + 1].a) / 2.0 - 0.05 }
+        o.push(Point { t: from, v: values[i] })
+        o.push(Point { t: most(to, from + 0.001), v: values[i] })
     }
     o
 }
@@ -238,15 +271,15 @@ priv fn produce(stems: Stems, back: Vec<Pair>, curve: Vec<Point>, g: Guide, w: W
     add_at(mut y, done[3], -0.45) { i => third[i].to_f64() }
     add_scaled(mut y, done[4], 1.0, 1.0) { i => low[i].to_f64() * clamp((pitch[i].to_f64() - 55.0) / 4.0, 0.0, 1.0) }
     if stems.extra.len() > 0 { add_scaled(mut y, done[5], 0.9, 0.9) { _i => 1.0 } }
-    // The echo answers only in the gaps.
+    // A wish opens the door to the room, so what already rings in there may die away. The echo answers only in the gaps.
     let busy = averaged(highest(envelope(lead, 0.12), samples_in(0.15)), samples_in(0.12))
     let plate = riding(v, w, "plate", n)
     let hall = riding(v, w, "hall", n)
     let echo = riding(v, w, "echo", n)
     let dry = y.clone()
-    add_scaled(mut y, plated(dry, 0.9, 0.022, 1), 1.0, 1.0) { i => plate[i].to_f64() }
-    add_scaled(mut y, plated(lead, 2.3, 0.035, 2), 1.0, 1.0) { i => hall[i].to_f64() }
-    add_scaled(mut y, echoed(lead, 60.0 / w.bpm * w.song("echo_beats", 1.5)), 1.0, 1.0) { i => echo[i].to_f64() * (1.0 - 0.8 * clamp(busy[i].to_f64() / 0.05, 0.0, 1.0)) }
+    add_scaled(mut y, plated(times_line(dry, plate), 0.9, 0.022, 1), 1.0, 1.0) { _i => 1.0 }
+    add_scaled(mut y, plated(times_line(lead, hall), 2.3, 0.035, 2), 1.0, 1.0) { _i => 1.0 }
+    add_scaled(mut y, echoed(times_line(lead, echo), 60.0 / w.bpm * w.song("echo_beats", 1.5)), 1.0, 1.0) { i => (1.0 - 0.8 * clamp(busy[i].to_f64() / 0.05, 0.0, 1.0)) }
     // The music makes room for his words while he sings.
     let on = averaged(highest(changed(envelope(y, 0.12)) { e => clamp(e / 0.06, 0.0, 1.0) }, samples_in(0.12)), samples_in(0.35))
     let duck = w.song("duck", 0.22)
@@ -256,27 +289,28 @@ priv fn produce(stems: Stems, back: Vec<Pair>, curve: Vec<Point>, g: Guide, w: W
     let body = heard_in(y, 150.0, 700.0)
     let music_words = heard_in(music, 700.0, 5000.0)
     let music_body = heard_in(music, 150.0, 700.0)
-    let up: Vec<Point> = []
-    let down: Vec<Point> = []
+    let loudest = -200.0
+    for s in v { loudest = most(loudest, level_of(music_words, s.a, s.z)) }
+    let up: Vec<f64> = []
+    let down: Vec<f64> = []
     for s in v {
-        let gain = level_of(music_words, s.a, s.z) - level_of(words, s.a, s.z) + w.verse(s.n, "over", 7.0)
+        let beds = most(level_of(music_words, s.a, s.z), loudest - HUSH)
+        let gain = beds - level_of(words, s.a, s.z) + w.verse(s.n, "over", 7.0)
         let less = least(0.0, w.verse(s.n, "body", 4.0) - (level_of(body, s.a, s.z) - level_of(music_body, s.a, s.z)) - gain)
-        for t in [s.a - 0.1, s.z + 0.1] {
-            up.push(Point { t, v: gain })
-            down.push(Point { t, v: most(less * w.song("trim", 1.35), -12.0) })
-        }
+        up.push(gain)
+        down.push(most(less * w.song("trim", 1.35), -12.0))
     }
-    let line = drawn(down, n, 0.0)
+    let line = drawn(stepped_line(v, down), n, 0.0)
     y = both_ways(y, still(y, .Band, 1, 130.0, 750.0)) { i, a, m => a - m * (1.0 - from_db(line[i].to_f64())) }
-    y = shifted(y, up)
+    y = shifted(y, stepped_line(v, up))
     // The body cut takes some of the words with it: give half of that back.
     let left = heard_in(y, 700.0, 5000.0)
-    let again: Vec<Point> = []
+    let again: Vec<f64> = []
     for s in v {
-        let more = 0.5 * clamp(w.verse(s.n, "over", 7.0) - (level_of(left, s.a, s.z) - level_of(music_words, s.a, s.z)), -3.0, 4.0)
-        for t in [s.a - 0.1, s.z + 0.1] { again.push(Point { t, v: more }) }
+        let more = 0.5 * clamp(w.verse(s.n, "over", 7.0) - (level_of(left, s.a, s.z) - most(level_of(music_words, s.a, s.z), loudest - HUSH)), -3.0, 4.0)
+        again.push(more)
     }
-    y = shifted(y, again)
+    y = shifted(y, stepped_line(v, again))
     let gain = w.song("gain", 0.8)
     let sum = squeezed(both_ways(music, y) { _i, a, c => gain * (a + c) }, 1.6, 2.0, 0.03, 0.2)
     let (mix, held) = under_ceiling(filtered(sum, .Low, 4, 19000.0, 0.0))

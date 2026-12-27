@@ -84,3 +84,118 @@ test "the tone of his high notes is a choice per song" {
     assert with_round("${mix}round 0.50\n", 0.0) == mix
     assert with_round("round 1\n$mix", 1.0) == "round 1\n$mix"
 }
+
+/// Whether a line of an edit is refused, with a reason that holds `why`.
+priv fn turned_down(line: str, why: str) -> bool needs { std.sys.Fs } fails { Unreadable } {
+    let d = opened("/song")?
+    let said = ""
+    obey_all(mut d, line) catch { Unreadable { why: w } => said = w.clone() }
+    said.contains(why) && said.len() > 0
+}
+
+test "numbers and words an edit cannot use are refused with advice" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        small_song()?
+        for l in ["pitch all 0.5", "pitch all 1/2", "pitch all nan", "pitch 2 14 2", "note 9 A2 -1 la", "note 9 A2 inf la", "breath 5 0.3 0", "breath 5 -1 0.1", "loud all 2", "side lead 3", "gain lead nan", "backing inf", "highs nan", "break all maybe", "delete all now", "start 2 0.1 joined", "move all nan", "split 2 nan", "pitch all", "track lead lead"] { assert turned_down(l, "")? }
+        assert turned_down("pitch all 0.5", "whole semitones")? && turned_down("pitch 2 14 2", "pitch WHICH SEMITONES")?
+        let d = opened("/song")?
+        obey_all(mut d, "breath 5 0.3\nbreath 6 0.3 0.2\npitch all -2\nstart 2.4 0.02 join\nbreak all on\nside lead -1")?
+        let refused = false
+        let _ = edit_by_text(["do", "/song", "--if", "", "pitch all 1"]) catch { _ => {
+            refused = true
+            1u8
+        } }
+        assert refused && std.sys.Fs.read_text("/song/lead.txt")? == SCORE
+    } }
+}
+
+test "undo puts back only what the edit wrote, even if the song is broken now" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } { provide { std.tasks.PoolTasks } {
+        small_song()?
+        std.sys.Fs.write_atomic("/song/band.txt", "old\n")?
+        assert agent(["do", "/song", "highs 0.5"]) == 0
+        std.sys.Fs.write_atomic("/song/band.txt", "new\n")?
+        std.sys.Fs.write_atomic("/song/lead.txt", "${SCORE}% later\n")?
+        std.sys.Fs.write_atomic("/song/mix.txt", "nonsense\n")?
+        assert agent(["undo", "/song"]) == 0
+        assert std.sys.Fs.read_text("/song/mix.txt")? == "% mix\ntrack lead m 0 0\noffset 1.5\n"
+        assert std.sys.Fs.read_text("/song/band.txt")? == "new\n" && std.sys.Fs.read_text("/song/lead.txt")? == "${SCORE}% later\n"
+        assert agent(["undo", "/song"]) == 1
+    } } }
+}
+
+test "undo of an old whole-song backup leaves handwritten files alone" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } { provide { std.tasks.PoolTasks } {
+        small_song()?
+        let old = "/song/history/2026-01-01_00-00-00"
+        std.sys.Fs.make_dir_all(old)?
+        for (name, text) in [("mix.txt", "track lead m 0 -3\n"), ("lead.txt", "tempo 60\nA2 1 か\n"), ("guide.txt", "g\n"), ("band.txt", "old\n"), ("record.txt", "old\n"), ("harmony.txt", "old\n")] {
+            std.sys.Fs.write_atomic("$old/$name", text)?
+            if name != "mix.txt" && name != "lead.txt" { std.sys.Fs.write_atomic("/song/$name", "new\n")? }
+        }
+        assert agent(["undo", "/song"]) == 0
+        assert std.sys.Fs.read_text("/song/mix.txt")? == "track lead m 0 -3\n" && std.sys.Fs.read_text("/song/lead.txt")? == "tempo 60\nA2 1 か\n" && std.sys.Fs.read_text("/song/guide.txt")? == "g\n"
+        for name in ["band.txt", "record.txt", "harmony.txt"] { assert std.sys.Fs.read_text("/song/$name")? == "new\n" }
+        assert std.sys.Fs.read_text("/song/history/undone-2026-01-01_00-00-00/band.txt")? == "old\n"
+        assert std.sys.Fs.read_text("/song/history/undone-2026-01-01_00-00-00/lead.txt")? == SCORE
+    } } }
+}
+
+/// A second of a quiet tone as a wav file.
+priv fn some_wav() -> Vec<u8> {
+    let x: Vec<Pair> = []
+    for i in 0..48000u64 {
+        let v = 0.1 * (i.to_f64() * 0.05).sin()
+        x.push(Pair { l: v, r: v })
+    }
+    wav_bytes(x)
+}
+
+test "set and the first measure can be undone, and music in the folder is used where it is" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } { provide { std.tasks.PoolTasks } {
+        small_song()?
+        let mix = std.sys.Fs.read_text("/song/mix.txt")?
+        std.sys.Fs.write("/song/band.wav", some_wav())?
+        std.sys.Fs.write("/other.wav", some_wav())?
+        assert agent(["set", "/song", "backing band.wav"]) == 0
+        assert std.sys.Fs.read_text("/song/mix.txt")?.contains("backing band.wav 0") && !std.sys.Fs.exists("/song/backing.wav")?
+        assert agent(["set", "/song", "backing /other.wav"]) == 0
+        assert std.sys.Fs.exists("/song/backing.wav")?
+        assert agent(["undo", "/song"]) == 0 && !std.sys.Fs.exists("/song/backing.wav")?
+        assert agent(["undo", "/song"]) == 0 && std.sys.Fs.read_text("/song/mix.txt")? == mix
+        assert agent(["measure", "/song", "/other.wav", "0.1"]) == 0 && std.sys.Fs.exists("/song/guide.txt")?
+        assert agent(["undo", "/song"]) == 0 && !std.sys.Fs.exists("/song/guide.txt")? && std.sys.Fs.exists("/other.wav")?
+        let kept = false
+        for f in std.sys.Fs.list("/song/history")? { if std.sys.Fs.exists("/song/history/${f.name}/guide.txt")? { kept = true } }
+        assert kept
+    } } }
+}
+
+test "new touches no folder that holds any part of a song" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } { provide { std.tasks.PoolTasks } {
+        for name in ["lead.txt", "lead.curve", "backing.wav", "mix.txt"] {
+            std.sys.Fs.make_dir_all("/$name")?
+            std.sys.Fs.write_atomic("/$name/$name", "mine")?
+            assert agent(["new", "/$name"]) == 1 && std.sys.Fs.read_text("/$name/$name")? == "mine" && std.sys.Fs.list("/$name")?.len() == 1
+        }
+    } } }
+}
+
+test "check finds what the singer refuses, once" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } { provide { std.tasks.PoolTasks } {
+        small_song()?
+        assert agent(["check", "/song"]) == 0
+        for bad in ["mic boo\n", "lyrics en one two\nA2 1\n", "A2 1 か louder=1\n"] {
+            std.sys.Fs.write_atomic("/song/lead.txt", "$SCORE$bad")?
+            assert agent(["check", "/song"]) == 1
+        }
+        std.sys.Fs.write_atomic("/song/lead.txt", "${SCORE}A2 1 k\n")?
+        let d = opened("/song")?
+        let (more, _) = strict_look(d)
+        let (_, bad) = problems(d)
+        assert more.is_empty() && bad == 1
+        std.sys.Fs.write_atomic("/song/lead.txt", "lyrics en zorp\nA2 1\n")?
+        let (_, guessed) = strict_look(opened("/song")?)
+        assert guessed == ["zorp = Z AO R P"] && agent(["check", "/song"]) == 0
+    } } }
+}

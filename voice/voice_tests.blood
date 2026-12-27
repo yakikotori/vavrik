@@ -264,3 +264,24 @@ test "an h and an f do not sting" {
     assert h < -20.0
     assert f < -20.0
 }
+
+test "silence can be faded in and out of" {
+    let m = parse_mix("track lead m 0 0\nlevel 1 0\nlevel 3 1\nlevel 4 0\n")?
+    assert ride_at(m.ride, 0.0) == 0.0 && (ride_at(m.ride, 2.0) - 0.5).abs() < 0.000001 && ride_at(m.ride, 3.5).is_finite() && ride_at(m.ride, 9.0) == 0.0
+}
+
+test "a long rest does not push a phrase into the ceiling" {
+    let short: Vec<Pair> = []
+    for i in 0..48000u64 { short.push(Pair { l: 0.1 * (0.05 * i.to_f64()).sin(), r: 0.0 }) }
+    let long = short.clone()
+    for _ in 0..2000000u64 { long.push(Pair {}) }
+    let was = 0.16 / loudness(short)
+    assert gain_to(short, 0.16) == was
+    assert (gain_to(long, 0.16) / was - STANDS_OUT).abs() < 0.01
+}
+
+test "a stressed word keeps its first t, and little keeps its tap" {
+    let song = parse_score("tempo 60\nlyrics en my tip little\nC3 0.4\nC3 0.4\nC3 0.4\nC3 0.4\n")?
+    tap_ts(mut song)
+    assert song.notes[1].onset[0].name == "T" && song.notes[3].onset[0].name == "D"
+}

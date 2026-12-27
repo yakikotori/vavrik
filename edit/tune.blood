@@ -295,10 +295,19 @@ priv fn without(p: Page, gone: Vec<u64>) -> Page {
     out
 }
 
+/// Remembers how the note is spelled, unless somebody wrote a comment of their own there.
+priv fn keep_spelling(mut n: Tone) {
+    if n.comment.len() > 0 && quoted(n.comment).is_empty() {
+        n.label = remembered(n)
+        return
+    }
+    n.comment = if n.label == n.sounds { "" } else { "\"${n.label}\"" }
+}
+
 priv fn put_words(mut n: Tone, x: Spoken) {
     n.sounds = x.sounds.clone()
     n.label = x.label.clone()
-    n.comment = if x.label == x.sounds { "" } else { "\"${x.label}\"" }
+    keep_spelling(mut n)
     look(mut n)
 }
 
@@ -328,10 +337,13 @@ priv fn split_note(p: Page, id: u64, cut: f64, fresh: u64) -> Page {
     if a != n.sounds {
         left.sounds = a
         look(mut left)
-        if n.label != n.sounds { left.comment = "\"${n.label}\"" } else { left.label = left.sounds.clone() }
+        if n.label == n.sounds { left.label = left.sounds.clone() }
+        keep_spelling(mut left)
     }
     left.len = cut - at
     let right = n.clone()
+    // The comment stays with the first half.
+    right.comment = ""
     put_words(mut right, Spoken { sounds: b.clone(), label: b })
     right.len = at + n.len - cut
     right.crack = .None

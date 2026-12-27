@@ -94,6 +94,9 @@ priv fn comment_of(line: str) -> str {
     line[at + 1..line.len()].trim().clone()
 }
 
+/// The spelling of a syllable that a comment remembers, or nothing if the comment is somebody's own.
+priv fn quoted(comment: str) -> str { if comment.len() > 2 && comment.starts_with("\"") && comment.ends_with("\"") { comment[1..comment.len() - 1].clone() } else { "" } }
+
 priv fn read_tone(line: str, key: f64, beat: f64) -> Option<Tone> {
     let w = words_of(line)
     let .Some(value) = some_positive(w, 1) else { return .None }
@@ -338,7 +341,11 @@ priv fn write_sheet(old: str, entries: Vec<Entry>, lines: Vec<i64>) -> (str, Vec
 
 // Words
 
-pub struct Spoken { sounds: str, label: str }
+pub struct Spoken {
+    sounds: str, label: str,
+    /// On the first syllable of a word whose sounds are a guess: the word and its sounds.
+    guess: str = ""
+}
 
 /// Fills in what the page shows about the sounds of a note.
 priv fn look(mut n: Tone) {
@@ -415,6 +422,7 @@ priv fn spoken(lang: str, words: str) -> Vec<Spoken> {
     let sounds: Vec<str> = []
     for s in all.syllables { sounds.push(joined_words(s, 0, s.len())) }
     let labels: Vec<str> = []
+    let guesses: Vec<str> = []
     let carry = ""
     let word = ""
     let clean = glyphs(words)
@@ -428,15 +436,18 @@ priv fn spoken(lang: str, words: str) -> Vec<Spoken> {
         let n: u64 = 0
         try { n = read_text(lang, word)?.syllables.len() } catch { _ => {} }
         if n == 0 { carry.push("$word ") }
+        let guess = guess_of(lang, word)
         for p in pieces(word, n) {
             labels.push("$carry$p")
+            guesses.push(guess)
             carry = ""
+            guess = ""
         }
         word = ""
     }
     let fits = labels.len() == sounds.len()
     let out: Vec<Spoken> = []
-    for i in 0..sounds.len() { out.push(Spoken { sounds: sounds[i].clone(), label: if fits { labels[i].clone() } else { sounds[i].clone() } }) }
+    for i in 0..sounds.len() { out.push(Spoken { sounds: sounds[i].clone(), label: if fits { labels[i].clone() } else { sounds[i].clone() }, guess: if fits { guesses[i].clone() } else { "" } }) }
     out
 }
 
@@ -481,7 +492,7 @@ priv fn typed(s: str, wanted: u64) -> Vec<Spoken> {
             for p in parts { out.push(Spoken { sounds: p.clone(), label: p.clone() }) }
         } else {
             while end < tokens.len() && script(tokens[end]) == lang { end += 1 }
-            for x in spoken(lang, joined_words(tokens, k, end)) { out.push(Spoken { sounds: x.sounds.clone(), label: x.label.clone() }) }
+            for x in spoken(lang, joined_words(tokens, k, end)) { out.push(x.clone()) }
         }
         k = end
     }
@@ -490,8 +501,8 @@ priv fn typed(s: str, wanted: u64) -> Vec<Spoken> {
 
 /// A spelling is remembered as a quoted comment at the end of the note.
 priv fn remembered(n: Tone) -> str {
-    let c = n.comment.clone()
-    if c.len() > 2 && c.starts_with("\"") && c.ends_with("\"") { return c[1..c.len() - 1].clone() }
+    let c = quoted(n.comment)
+    if c.len() > 0 { return c }
     let small = false
     for x in n.sounds.chars() {
         if x > 127 { return n.sounds.clone() }
@@ -538,28 +549,38 @@ priv fn reword(line: str, k: u64, v: f64) -> str {
     line.clone()
 }
 
-/// Puts new pitches into a curve file; lines whose pitch did not change keep their text.
+/// Puts new pitches into a curve file; every other line keeps its text letter for letter.
 priv fn bend(text: str, old: Vec<Point>, new: Vec<Point>) -> str {
     let changed = old.len() != new.len()
     if !changed { for i in 0..new.len() { if (new[i].v - old[i].v).abs() >= 0.00005 { changed = true } } }
     if !changed { return text.clone() }
     let end = line_end(text)
-    let out = ""
-    let i: u64 = 0
-    for l in text.lines() {
-        if i < new.len() && (new[i].v - old[i].v).abs() >= 0.00005 { out.push("${std.text.split(l, " ")[0]} ${fixed(new[i].v, 4)}") } else { out.push(l) }
-        out.push(end)
-        i += 1
+    let lines = std.text.split(text, "\n")
+    // The line of each point. Of several lines for one moment the last is the point.
+    let place: Vec<u64> = []
+    let last = 0.0
+    for k in 0..lines.len() {
+        let w = std.text.split_whitespace(lines[k])
+        if w.is_empty() { continue }
+        let t = some_number(w[0]) ?? 0.0
+        if place.len() > 0 && t == last { place[place.len() - 1] = k } else { place.push(k) }
+        last = t
     }
-    for k in i..std.num.max(new.len(), i) { out.push("${fixed(new[k].t, 4)} ${fixed(new[k].v, 4)}$end") }
+    for i in 0..std.num.min(place.len(), new.len()) {
+        if i < old.len() && (new[i].v - old[i].v).abs() < 0.00005 { continue }
+        let k = place[i]
+        lines[k] = "${std.text.split_whitespace(lines[k])[0]} ${fixed(new[i].v, 4)}${if lines[k].ends_with("\r") { "\r" } else { "" }}"
+    }
+    let out = std.text.join(lines, "\n")
+    if new.len() > place.len() && out.len() > 0 && !out.ends_with("\n") { out.push(end) }
+    for k in place.len()..std.num.max(new.len(), place.len()) { out.push("${fixed(new[k].t, 4)} ${fixed(new[k].v, 4)}$end") }
     out
 }
 
 pub struct Piece { score: str, curve: Vec<Point> }
 
-/// One stretch of a part as a score of its own, starting `zero` seconds later.
-priv fn cut_piece(score: str, curve: Vec<Point>, zero: f64, from: f64, to: f64) -> Option<Piece> {
-    let sheet = read_sheet(score)
+/// The entry a passage must begin with: the first note that sounds in it, or the note that one holds.
+priv fn first_in(sheet: Sheet, from: f64, to: f64) -> Option<u64> {
     let n = sheet.entries.len()
     let first = n
     for k in 0..n {
@@ -568,7 +589,6 @@ priv fn cut_piece(score: str, curve: Vec<Point>, zero: f64, from: f64, to: f64) 
         }
     }
     if first == n { return .None }
-    // A held note needs the one it continues.
     for back in 0..first {
         let k = first
         let held = false
@@ -580,6 +600,13 @@ priv fn cut_piece(score: str, curve: Vec<Point>, zero: f64, from: f64, to: f64) 
         }
         first = k
     }
+    .Some(first)
+}
+
+/// One stretch of a part as a score of its own, starting `zero` seconds later.
+priv fn cut_piece(score: str, curve: Vec<Point>, zero: f64, from: f64, to: f64) -> Option<Piece> {
+    let sheet = read_sheet(score)
+    let .Some(first) = first_in(sheet, from, to) else { return .None }
     let out = ""
     let at = sheet.start
     let key = 0.0
@@ -603,7 +630,9 @@ priv fn cut_piece(score: str, curve: Vec<Point>, zero: f64, from: f64, to: f64) 
                     out.push("R ${gap / sheet.beat}\n")
                     at += gap
                 }
-                out.push("${tone_line(t, key, "${t.len / sheet.beat}", false)}\n")
+                let n = t.clone()
+                if n.comment.is_empty() && sheet.fed[here] >= 0 { n.comment = "\"${sheet.fed_label[here]}\"" }
+                out.push("${tone_line(n, key, "${t.len / sheet.beat}", false)}\n")
                 at += t.len
             }
             .Rest { len: _ } => {}

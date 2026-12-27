@@ -52,6 +52,8 @@ priv fn parse_mix(text: str) -> Mix fails { Unreadable } {
 
 priv fn read_mix_line(mut m: Mix, w: Vec<str>) fails { Unreadable } {
     if w[0] == "track" && (w.len() == 5 || w.len() == 6) {
+        // Windows takes Lead.txt and lead.txt for one file.
+        for t in m.tracks { if std.text.lower(t.name) == std.text.lower(w[1]) { fail Unreadable { why: "there is already a track called `${t.name}`; give each track its own name and score" } } }
         m.tracks.push(Track {
             name: w[1].clone(), voice: std.text.lower(w[2]), pan: decimal(w[3])?, gain: from_db(decimal(w[4])?),
             late: if w.len() > 5 { decimal(w[5])? } else { 0.0 }
@@ -64,7 +66,9 @@ priv fn read_mix_line(mut m: Mix, w: Vec<str>) fails { Unreadable } {
         return
     }
     if w[0] == "level" && w.len() == 3 {
-        m.ride.push(Point { t: decimal(w[1])?, v: decimal(w[2])? })
+        let loud = decimal(w[2])?
+        if loud < 0.0 { fail Unreadable { why: "level goes from 0, silent, upwards; 1 leaves the voices as they are, so ${w[2]} means nothing" } }
+        m.ride.push(Point { t: decimal(w[1])?, v: loud })
         return
     }
     if w.len() != 2 { fail Unreadable { why: "cannot read `${w[0]}`" } }
@@ -96,7 +100,10 @@ priv fn ride_at(r: Vec<Point>, t: f64) -> f64 {
     if k == r.len() { return r[k - 1].v }
     let a = r[k - 1]
     let b = r[k]
-    (a.v.ln() + (b.v / a.v).ln() * (t - a.t) / (b.t - a.t)).exp()
+    let u = (t - a.t) / (b.t - a.t)
+    // Loudness moves evenly in decibels, which silence has none of.
+    if a.v <= 0.0 || b.v <= 0.0 { return lerp(a.v, b.v, u) }
+    (a.v.ln() + (b.v / a.v).ln() * u).exp()
 }
 
 priv fn voice_of(t: Track, m: Mix) -> Voice fails { Unreadable } {
@@ -151,7 +158,7 @@ priv fn mix_down(m: Mix, takes: Vec<Take>, back: Vec<Pair>) -> (Vec<Pair>, Vec<P
         let b = if i < back.len() { back[i] } else { Pair {} }
         sum.push(Pair { l: voice[i].l + b.l * m.backing_gain, r: voice[i].r + b.r * m.backing_gain })
     }
-    let gain = 0.17 / most(loudness(sum), 0.000000001)
+    let gain = gain_to(sum, 0.17)
     finish(mut voice, gain)
     finish(mut sum, gain)
     (voice, sum)
