@@ -1,0 +1,16 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/vavrik
+
+# Songs hold other people's music and words more often than not.
+*.wav
+*.mp3
+*.mp4
+/songs
+/hello
