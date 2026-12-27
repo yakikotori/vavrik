@@ -302,6 +302,9 @@ priv const CLOSE: f64 = 0.05
 priv const DARK: f64 = 0.05
 priv const SOFTER: f64 = 0.35
 
+/// The shortest rest that ends a breath, in seconds. Nobody stops for less: he snapped the last `t` and started over.
+priv const BREATH: f64 = 0.04
+
 /// Ears hurt first between 2 and 5 kHz, and cords that slam shut on a high note put most of their force there.
 /// How much more gently they meet at the top, and how far a bright vowel is rounded out of that band.
 priv const EASE: f64 = 0.6
@@ -394,7 +397,7 @@ priv fn plan(song: Song, acts: Vec<Act>, voice: Voice) -> Plan {
     while start < n_notes {
         let p0 = start
         let p1 = start + 1
-        while p1 < n_notes && song.notes[p1].at - (song.notes[p1 - 1].at + song.notes[p1 - 1].len) < 0.02 { p1 += 1 }
+        while p1 < n_notes && song.notes[p1].at - (song.notes[p1 - 1].at + song.notes[p1 - 1].len) < BREATH { p1 += 1 }
         start = p1
         let v = layout(song.notes, p0, p1, voice, acts)
         add_hisses(v, voice, mut out.hisses)
