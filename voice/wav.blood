@@ -1,0 +1,97 @@
+namespace vavrik
+
+/// 24-bit stereo at 48 kHz.
+priv fn wav_bytes(x: Vec<Pair>) -> Vec<u8> {
+    let bytes = x.len() * 6
+    let o = Vec.with_capacity<u8>(44 + bytes)
+    o.push_str("RIFF")
+    o.push_u32_le((36 + bytes).to_u32())
+    o.push_str("WAVEfmt ")
+    o.push_u32_le(16)
+    o.push_u16_le(1)
+    o.push_u16_le(2)
+    o.push_u32_le(48000)
+    o.push_u32_le(288000)
+    o.push_u16_le(6)
+    o.push_u16_le(24)
+    o.push_str("data")
+    o.push_u32_le(bytes.to_u32())
+    for v in x {
+        o.push_u24_le(((clamp(v.l, -1.0, 1.0) * 8388607.0).to_i64() & 0xFFFFFF).to_u32())
+        o.push_u24_le(((clamp(v.r, -1.0, 1.0) * 8388607.0).to_i64() & 0xFFFFFF).to_u32())
+    }
+    o
+}
+
+/// 32-bit floating point stereo, for stems that may peak over full scale.
+priv fn wav_loose(y: Stereo) -> Vec<u8> {
+    let bytes = y.len() * 8
+    let o = Vec.with_capacity<u8>(44 + bytes)
+    o.push_str("RIFF")
+    o.push_u32_le((36 + bytes).to_u32())
+    o.push_str("WAVEfmt ")
+    o.push_u32_le(16)
+    o.push_u16_le(3)
+    o.push_u16_le(2)
+    o.push_u32_le(48000)
+    o.push_u32_le(384000)
+    o.push_u16_le(8)
+    o.push_u16_le(32)
+    o.push_str("data")
+    o.push_u32_le(bytes.to_u32())
+    for i in 0..y.len() {
+        o.push_u32_le(y.l[i].to_bits())
+        o.push_u32_le(y.r[i].to_bits())
+    }
+    o
+}
+
+priv fn le(b: Vec<u8>, at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..n { if at + k < b.len() { v = v | (b[at + k].to_u64() << (8 * k).to_u32()) } }
+    v
+}
+
+priv fn one_sample(b: Vec<u8>, at: u64, float: bool, size: u64) -> f64 {
+    let v = le(b, at, size)
+    if float { return std.f32.from_bits(v.to_u32()).to_f64() }
+    let half: u64 = 1u64 << (8 * size - 1).to_u32()
+    let signed = if v >= half { v.to_i64() - 2 * half.to_i64() } else { v.to_i64() }
+    signed.to_f64() / half.to_f64()
+}
+
+/// Reads a 48 kHz file: 16, 24 or 32 bit, whole numbers or floating point, mono or stereo.
+priv fn wav_read(b: Vec<u8>) -> Vec<Pair> fails { Unreadable } {
+    if b.len() < 12 || le(b, 0, 4) != 0x46464952 || le(b, 8, 4) != 0x45564157 { fail Unreadable { why: "not a wav file" } }
+    let at: u64 = 12
+    let kind: u64 = 0
+    let ch: u64 = 0
+    let rate: u64 = 0
+    let size: u64 = 0
+    while at + 8 <= b.len() {
+        let id = le(b, at, 4)
+        let len = le(b, at + 4, 4)
+        let body = at + 8
+        if id == 0x20746D66 {
+            kind = le(b, body, 2)
+            if kind == 0xFFFE { kind = le(b, body + 24, 2) }
+            ch = le(b, body + 2, 2)
+            rate = le(b, body + 4, 4)
+            size = le(b, body + 14, 2) / 8
+        }
+        if id == 0x61746164 {
+            if rate != 48000 || ch < 1 || ch > 2 { fail Unreadable { why: "must be 48 kHz, mono or stereo" } }
+            let float = kind == 3
+            if !(float && size == 4) && !(kind == 1 && size >= 2 && size <= 4) { fail Unreadable { why: "unknown sample format" } }
+            let n = std.num.min(len, b.len() - body) / (size * ch)
+            let out = Vec.with_capacity<Pair>(n)
+            for i in 0..n {
+                let p = body + i * size * ch
+                out.push(Pair { l: one_sample(b, p, float, size), r: one_sample(b, p + size * (ch - 1), float, size) })
+            }
+            return out
+        }
+        at = body + len + len % 2
+    }
+    fail Unreadable { why: "no sound in it" }
+}

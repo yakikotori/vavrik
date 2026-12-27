@@ -1,0 +1,270 @@
+namespace vavrik
+
+// The mouth and throat as a tube. Its width along the way decides the vowel,
+// pinching it makes consonants, and sound simply travels through it, so every
+// sound runs into the next as it does in a real mouth.
+
+/// Distance sound covers in one sample, in centimetres.
+priv const STEP: f64 = 35000.0 / 96000.0
+priv const NOSE: f64 = 28.0
+priv const TUBE: f64 = 3.0
+
+/// A pocket beside the voice box, this many sections up and this many deep, in square centimetres.
+/// It swallows sound near 5 kHz, as the two pockets in a real throat do.
+/// The search for mouth shapes leaves it out: with it, several shapes fit one vowel and he flutters between them.
+priv const POCKET_AT: u64 = 6
+priv const POCKET_DEEP: u64 = 5
+priv const POCKET: f64 = 1.2
+/// How much of each step the walls blur. It costs the high sound more than the low.
+priv const BLUR: f64 = 0.03
+/// How much narrower the throat is just above the cords.
+priv const NECK: f64 = 0.8
+
+/// `flesh` says how much of the real throat's detail is there, 0 to 1.
+priv fn flow(area: [f64], f: f64, flesh: f64) -> f64 {
+    let w = 2.0 * PI * f / SR * (1.0 + BLUR * flesh)
+    let s = w.sin()
+    let c = w.cos()
+    let p = 0.0
+    let u = 1.0
+    let i = area.len()
+    while i > 0 {
+        i -= 1
+        let a = area[i]
+        let q = c * p + s * u / a
+        u = c * u - s * p * a
+        p = q
+    }
+    u
+}
+
+/// The first four resonances of a tube closed at the cords and open at the lips.
+priv fn resonances(area: [f64], flesh: f64) -> [f64; 4] {
+    let out: [f64; 4] = [9000.0; 4]
+    let n: u64 = 0
+    let f: f64 = 60.0
+    let last = flow(area, 60.0, flesh)
+    while n < 4 && f < 9000.0 {
+        let next = flow(area, f + 45.0, flesh)
+        if last * next <= 0.0 {
+            let a = f
+            let b = f + 45.0
+            let fa = last
+            for _ in 0..7u64 {
+                let m = (a + b) / 2.0
+                let v = flow(area, m, flesh)
+                if fa * v <= 0.0 { b = m } else {
+                    a = m
+                    fa = v
+                }
+            }
+            out[n] = (a + b) / 2.0
+            n += 1
+        }
+        f += 45.0
+        last = next
+    }
+    out
+}
+
+/// Tube shapes are four smooth ripples in width; each one mostly moves one resonance.
+pub struct Shaper { n: u64, ripple: [f64; 4], flesh: f64 }
+
+priv fn sections(scale: f64) -> u64 { (17.5 / scale / STEP).round().to_u64() }
+
+pub fn Shaper.new(scale: f64, flesh: f64) -> Shaper { Shaper { n: sections(scale), ripple: [0.0, 0.0, 0.0, 0.0], flesh } }
+
+pub fn Shaper.build(s: Shaper, c: [f64; 4]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(s.n)
+    for i in 0..s.n {
+        let x = (i.to_f64() + 0.5) / s.n.to_f64()
+        let w = 0.0
+        for k in 0..4u64 { w += c[k] * ((2 * k + 1).to_f64() * PI * x).cos() }
+        if s.flesh > 0.0 { w -= s.flesh * NECK * (1.0 - smooth((i.to_f64() - 3.0) / 5.0)) }
+        out.push(TUBE * w.exp())
+    }
+    out
+}
+
+priv fn logs(x: [f64; 4]) -> [f64; 4] { [x[0].ln(), x[1].ln(), x[2].ln(), x[3].ln()] }
+
+/// Finds the shape with these resonances, starting from the previous shape.
+pub fn Shaper.fit(mut s: Shaper, want: [f64; 4]) -> Vec<f64> {
+    let goal = logs(want)
+    for _ in 0..4u64 {
+        let now = logs(resonances(s.build(s.ripple), s.flesh))
+        let miss = [goal[0] - now[0], goal[1] - now[1], goal[2] - now[2], goal[3] - now[3]]
+        if miss[0].abs() < 0.01 && miss[1].abs() < 0.01 && miss[2].abs() < 0.01 && miss[3].abs() < 0.01 { break }
+        let m: [f64; 16] = [0.0; 16]
+        for k in 0..4u64 {
+            let c = s.ripple
+            c[k] += 0.05
+            let r = logs(resonances(s.build(c), s.flesh))
+            for i in 0..4u64 { m[i * 4 + k] = (r[i] - now[i]) / 0.05 }
+        }
+        // Damped least squares, so impossible targets give the nearest shape.
+        let q: [f64; 20] = [0.0; 20]
+        for i in 0..4u64 {
+            for j in 0..4u64 {
+                let sum = 0.0
+                for k in 0..4u64 { sum += m[k * 4 + i] * m[k * 4 + j] }
+                q[i * 5 + j] = sum + (if i == j { 0.0008 } else { 0.0 })
+            }
+            let sum = 0.0
+            for k in 0..4u64 { sum += m[k * 4 + i] * miss[k] }
+            q[i * 5 + 4] = sum
+        }
+        for i in 0..4u64 {
+            for j in 0..4u64 {
+                if i != j {
+                    let r = q[j * 5 + i] / q[i * 5 + i]
+                    for k in i..5 { q[j * 5 + k] -= r * q[i * 5 + k] }
+                }
+            }
+        }
+        for i in 0..4u64 {
+            s.ripple[i] = clamp(s.ripple[i] + clamp(q[i * 5 + 4] / q[i * 5 + i], -0.5, 0.5), -2.4, 2.4)
+        }
+    }
+    s.build(s.ripple)
+}
+
+/// Narrows the tube around one place. `w` is how far the gesture has got, 0 to 1.
+priv fn pinch(mut area: Vec<f64>, place: f64, gap: f64, w: f64) {
+    let at = place * (area.len().to_f64() - 1.0)
+    for i in 0..area.len() {
+        // Flat for one section, then widening over about a centimetre and a half.
+        let d = most((i.to_f64() - at).abs() - 0.5, 0.0) * STEP
+        let near = w * (-(d * d)).exp()
+        if area[i] > gap { area[i] = (area[i].ln() * (1.0 - near) + gap.ln() * near).exp() }
+    }
+}
+
+pub struct Tract {
+    n: u64, m: u64, velum: u64,
+    area: [f64; 96], fwd: [f64; 96], back: [f64; 96], nose_fwd: [f64; 96], nose_back: [f64; 96], nose: [f64; 96],
+    open: f64 = 0.0,
+    /// How gradually the passage to the nose shuts, 0 for all at once.
+    ease: f64 = 0.0,
+    lip: f64 = 0.0, cords: f64 = 0.0, nostril: f64 = 0.0,
+    loss: f64 = 0.9984,
+    flesh: f64 = 0.0,
+    /// How open the cords are, 0 to 1. Open cords let sound leak down into the chest.
+    leak: f64 = 0.0,
+    /// The air pushing back on the cords, and how hard it usually does.
+    press: f64 = 0.0, usual: f64 = 0.0,
+    /// Air rushing past the narrowest place, and the section it starts in.
+    gust: f64 = 0.0, gust_at: u64 = 0,
+    pocket: [f64; 10] = [0.0; 10], pocket_now: u64 = 0,
+    old_fwd: [f64; 96] = [0.0; 96], old_back: [f64; 96] = [0.0; 96]
+}
+
+pub fn Tract.new(scale: f64, flesh: f64) -> Tract {
+    let n = sections(scale)
+    let m = (NOSE / scale * 1.1).round().to_u64()
+    let nose: [f64; 96] = [0.0; 96]
+    for i in 0..m {
+        let x = i.to_f64() / (m - 1).to_f64()
+        nose[i] = 0.6 + 3.2 * (PI * std.f64.pow(x, 0.8)).sin() + 0.2 * x
+    }
+    Tract {
+        n, m, velum: (0.52 * n.to_f64()).to_u64(), area: [TUBE; 96], fwd: [0.0; 96], back: [0.0; 96],
+        nose_fwd: [0.0; 96], nose_back: [0.0; 96], nose, flesh
+    }
+}
+
+pub fn Tract.set(mut t: Tract, a: [f64], b: [f64], u: f64, loss: f64) {
+    for i in 0..t.n { t.area[i] = lerp(a[i], b[i], u) }
+    t.loss = (-PI * loss / SR).exp()
+}
+
+pub fn Tract.nose_in(mut t: Tract, x: f64) {
+    let i = t.m - 1
+    while i > 0 {
+        t.nose_fwd[i] = t.nose_fwd[i - 1]
+        i -= 1
+    }
+    t.nose_fwd[0] = x
+}
+
+/// How much the ringing throat changes each puff of air, and how much open cords let through.
+priv const PUSH_BACK: f64 = 0.30
+priv const LEAK: f64 = 0.28
+
+/// One sample: air from the cords in, sound at the lips and nostrils out.
+pub fn Tract.run(mut t: Tract, src: f64) -> f64 {
+    let n = t.n
+    let m = t.m
+    let end = t.fwd[n - 1]
+    let nose_end = t.nose_fwd[m - 1]
+    let f: [f64; 96] = [0.0; 96]
+    let b: [f64; 96] = [0.0; 96]
+    t.cords += (t.back[0] - t.cords) * 0.60
+    if t.flesh > 0.0 {
+        // The air already ringing in the throat holds back the next puff, or helps it along.
+        let rel = t.press / (t.usual + 0.000000001)
+        f[0] = src * (1.0 - PUSH_BACK * t.flesh * rel / (1.0 + rel.abs())) + (0.92 - LEAK * t.flesh * t.leak) * t.cords
+        t.press = 0.995 * t.press + f[0] + t.back[0]
+        t.usual += (t.press.abs() - t.usual) * 0.0004
+    } else { f[0] = src + 0.90 * t.cords }
+    for i in 0..n - 1 {
+        let a1 = t.area[i]
+        let a2 = t.area[i + 1]
+        if i == t.velum && t.open > 0.001 {
+            let an = t.open
+            let p = 2.0 * (a1 * t.fwd[i] + a2 * t.back[i + 1] + an * t.nose_back[0]) / (a1 + a2 + an)
+            b[i] = p - t.fwd[i]
+            f[i + 1] = p - t.back[i + 1]
+            // A passage almost shut mostly echoes what is already in the nose.
+            let through = if t.ease > 0.0 { least(an / t.ease, 1.0) } else { 1.0 }
+            t.nose_in(lerp(0.95 * t.nose_back[0], p - t.nose_back[0], through))
+        } else if t.flesh > 0.0 && i == POCKET_AT {
+            let an = POCKET * t.flesh
+            let echo = 0.96 * t.pocket[t.pocket_now]
+            let p = 2.0 * (a1 * t.fwd[i] + a2 * t.back[i + 1] + an * echo) / (a1 + a2 + an)
+            b[i] = p - t.fwd[i]
+            f[i + 1] = p - t.back[i + 1]
+            t.pocket[t.pocket_now] = p - echo
+            t.pocket_now = (t.pocket_now + 1) % (2 * POCKET_DEEP)
+        } else {
+            let d = (a1 - a2) / (a1 + a2) * (t.fwd[i] - t.back[i + 1])
+            b[i] = t.back[i + 1] + d
+            f[i + 1] = t.fwd[i] + d
+            if i == t.velum { t.nose_in(0.95 * t.nose_back[0]) }
+        }
+    }
+    // Lips and nostrils let more of the high sound out than the low.
+    // A wide open mouth lets out more than a small one.
+    t.lip += (end - t.lip) * (if t.flesh > 0.0 { lerp(0.50, 1.0 / (1.0 + 0.577 * t.area[n - 1].sqrt()), t.flesh) } else { 0.50 })
+    b[n - 1] = -0.94 * t.lip
+    if t.flesh > 0.0 {
+        if t.gust != 0.0 {
+            f[t.gust_at] += t.gust
+            b[t.gust_at - 1] -= t.gust
+        }
+        let blur = BLUR * t.flesh
+        for i in 0..n {
+            t.fwd[i] = (f[i] + (t.old_fwd[i] - f[i]) * blur) * t.loss
+            t.back[i] = (b[i] + (t.old_back[i] - b[i]) * blur) * t.loss
+            t.old_fwd[i] = f[i]
+            t.old_back[i] = b[i]
+        }
+    } else {
+        for i in 0..n {
+            t.fwd[i] = f[i] * t.loss
+            t.back[i] = b[i] * t.loss
+        }
+    }
+    t.nostril += (nose_end - t.nostril) * 0.5
+    let back = -0.90 * t.nostril
+    for i in 0..m - 1 {
+        // The outgoing wave was already shifted, so this walks both ways in place.
+        let x = t.nose_fwd[i + 1]
+        let y = t.nose_back[i + 1]
+        let d = (t.nose[i] - t.nose[i + 1]) / (t.nose[i] + t.nose[i + 1]) * (x - y)
+        t.nose_fwd[i + 1] = (x + d) * 0.997
+        t.nose_back[i] = (y + d) * 0.997
+    }
+    t.nose_back[m - 1] = back
+    (end - b[n - 1]) * t.area[n - 1] + (nose_end - back) * t.nose[m - 1] * 0.8
+}

@@ -1,0 +1,87 @@
+namespace vavrik
+
+// Japanese input: turns hiragana and katakana into sounds.
+
+priv fn letters(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() { out.push(c + 0) }
+    out
+}
+
+/// Where a letter stands in a list of letters.
+priv fn spot(s: str, c: u32) -> Option<u64> {
+    let i: u64 = 0
+    for x in s.chars() {
+        if x == c { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_kana(s: str) -> bool {
+    for c in s.chars() { if c < 0x3041 || c > 0x30FC { return false } }
+    true
+}
+
+priv fn kana_vowel(i: u64) -> str {
+    match i { 0 => "a_", 1 => "i_", 2 => "u_", 3 => "e_", _ => "o_" }
+}
+
+priv const KANA: str = "あいうえおかきくけこがぎぐげごさしすせそざじずぜぞたちつてとだぢづでどなにぬねのはひふへほばびぶべぼぱぴぷぺぽまみむめもらりるれろ"
+
+/// The consonant before the vowel, or nothing, and which vowel it is.
+priv fn mora(c: u32) -> Option<(str, u64)> {
+    if spot("やゆよ", c) is .Some(i) { return .Some(("j", i * 2)) }
+    if spot("わ", c) is .Some(_) { return .Some(("W", 0)) }
+    if spot("を", c) is .Some(_) { return .Some(("", 4)) }
+    let .Some(k) = spot(KANA, c) else { return .None }
+    let v = k % 5
+    let soft = v == 1
+    let onset = match k / 5 {
+        0 => ""
+        1 => if soft { "k'" } else { "k_" }
+        2 => if soft { "g'" } else { "g_" }
+        3 => if soft { "sh_" } else { "s_" }
+        4 => if soft { "j_" } else { "z_" }
+        5 => if soft { "ch_" } else if v == 2 { "ts" } else { "t_" }
+        6 => if soft { "j_" } else { "d_" }
+        7 => if soft { "n'" } else { "n" }
+        8 => if soft { "h'" } else if v == 2 { "f_" } else { "h_" }
+        9 => if soft { "b'" } else { "b" }
+        10 => if soft { "p'" } else { "p" }
+        11 => if soft { "m'" } else { "m" }
+        _ => if soft { "r'" } else { "r_" }
+    }
+    .Some((onset, v))
+}
+
+/// One sung syllable, for example きゃ, がっ, てぃ or ん.
+priv fn read_kana(s: str) -> Option<Vec<str>> {
+    let c = letters(s)
+    for i in 0..c.len() { if c[i] >= 0x30A1 && c[i] <= 0x30F6 { c[i] -= 0x60 } }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < c.len() {
+        if spot("んっー", c[i]) is .Some(k) {
+            if k == 0 { out.push(if out.is_empty() { "N_" } else { "n_" }) }
+            if k == 1 { out.push("q_") }
+        } else {
+            let .Some((onset, v)) = mora(c[i]) else { return .None }
+            if onset.len() > 0 { out.push(onset.clone()) }
+            let next = if i + 1 < c.len() { c[i + 1] } else { 0 }
+            if spot("ゃゅょ", next) is .Some(k) {
+                if onset.is_empty() { return .None }
+                if onset != "sh_" && onset != "ch_" && onset != "j_" { out.push("j") }
+                v = k * 2
+                i += 1
+            } else if spot("ぁぃぅぇぉ", next) is .Some(k) {
+                if spot("う", c[i]) is .Some(_) { out.push("W") }
+                v = k
+                i += 1
+            }
+            out.push(kana_vowel(v))
+        }
+        i += 1
+    }
+    .Some(move out)
+}

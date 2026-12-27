@@ -1,0 +1,201 @@
+namespace vavrik
+
+// Reads a score the way a singer would: decides what matters in each phrase
+// before any sound is made.
+
+priv fn floor(x: f64) -> f64 { std.f64.floor(x) }
+priv fn fract(x: f64) -> f64 { x - std.f64.trunc(x) }
+/// The remainder, with the sign of x.
+priv fn rest(x: f64, by: f64) -> f64 { x - by * std.f64.trunc(x / by) }
+
+/// Bends time so the second half of each beat arrives late.
+priv fn swing(song: Song, t: f64) -> f64 {
+    let b = (t - song.start) / song.beat
+    let whole = floor(b)
+    let u = b - whole
+    let v = if u < 0.5 { u / 0.5 * song.swing } else { lerp(song.swing, 1.0, (u - 0.5) / 0.5) }
+    song.start + (whole + v) * song.beat
+}
+
+/// 1 on the first beat of two, 2 on the other, 0 between beats.
+priv fn beat_kind(beats: f64) -> u64 {
+    if rest(beats, 2.0).abs() < 0.01 { 1 } else if fract(beats).abs() < 0.01 { 2 } else { 0 }
+}
+
+/// Phrases a tune with habits measured on a finished song: on the beat, notes that change
+/// in 50 ms around the vowel, no scoops, and air at the end of each line.
+priv fn phrase(mut song: Song, voice: Voice) {
+    let step = 0.05
+    let rng = Rng.new(voice.seed + 900)
+    let n = song.notes.len()
+    let ends: Vec<f64> = []
+    let starts: Vec<f64> = []
+    let mean = 0.0
+    for i in 0..n {
+        ends.push(song.notes[i].at + song.notes[i].len)
+        if i > 0 { starts.push(song.notes[i].at) }
+        mean += song.notes[i].midi
+    }
+    starts.push(std.f64.INFINITY)
+    mean /= n.to_f64()
+    let fresh = song.start
+    for i in 0..n {
+        let gap = starts[i] - ends[i]
+        let at = song.notes[i].at
+        let midi = song.notes[i].midi
+        let strong = match beat_kind((at - song.start) / song.beat) { 1 => 0.10, 2 => 0.05, _ => -0.03 }
+        song.notes[i].loud = clamp(song.notes[i].loud - 0.04 + strong + 0.015 * (midi - mean) + 0.04 * rng.next(), 0.4, 0.98)
+        if song.notes[i].push == 0.0 {
+            let high = clamp((midi - mean) / 6.0, -0.75, 1.0)
+            song.notes[i].push = most(high - (if gap > 0.05 { 0.25 } else { 0.0 }), -1.0)
+        }
+        if gap > 0.13 && gap.is_finite() {
+            let steal = least(0.3 * song.notes[i].len, 0.06)
+            song.notes[i].len -= steal
+            // He breathes when he has sung enough to need it, not at every gap.
+            let loud = 0.055 + 0.012 * rng.next()
+            let end = at + song.notes[i].len
+            if voice.clear < 0.5 && end - fresh > 2.4 {
+                song.breaths.push(Breath { at: end, len: gap + steal - 0.03, loud, out: false })
+                fresh = ends[i] + gap
+            }
+        }
+    }
+    let count = ((song.end + 1.0) / 0.005).to_u64()
+    let at: u64 = 0
+    let drift = 0.0
+    let curve = Vec.with_capacity<Point>(count)
+    for i in 0..count {
+        let t = i.to_f64() * 0.005
+        while at + 1 < n && t > song.notes[at + 1].at + step { at += 1 }
+        drift += (0.5 * rng.next() - drift) * 0.02
+        let here = song.notes[at].midi
+        let midi = if at + 1 < n { lerp(here, song.notes[at + 1].midi, smooth((t - song.notes[at + 1].at + step) / (2.0 * step))) } else { here }
+        curve.push(Point { t, v: midi + drift })
+    }
+    song.curve = curve
+}
+
+/// How a note is given: effort from 0, barely breathed, to 1, everything he has, and the
+/// semitones he starts below the note before sliding up.
+@derive(Copy)
+pub struct Act {
+    effort: f64, scoop: f64,
+    /// How much the note matters in its phrase, -1 to 1.
+    weight: f64 = 0.0
+}
+
+priv fn sounds_like(a: Note, b: Note) -> bool {
+    if (a.midi - b.midi).abs() > 0.1 { return false }
+    if a.vowel is .Some(x) { if b.vowel is .Some(y) { return x.name == y.name } }
+    false
+}
+
+/// What each note means to him: the top of a leap, a long note and the beat carry a line, a swallowed
+/// vowel or a quick step between two others does not. A line he has just sung comes back stronger.
+priv fn weigh(song: Song) -> Vec<f64> {
+    let n = song.notes.len()
+    let out: Vec<f64> = []
+    let from: u64 = 0
+    while from < n {
+        let to = from + 1
+        while to < n && song.notes[to].at - (song.notes[to - 1].at + song.notes[to - 1].len) < 0.02 { to += 1 }
+        let count = (to - from).to_f64()
+        let mean = 0.0
+        let usual = 0.0
+        for i in from..to {
+            mean += song.notes[i].midi / count
+            usual += song.notes[i].len / count
+        }
+        // The same words and notes as the phrase before.
+        let again = to - from > 3 && from >= to - from
+        if again { for i in from..to { if !sounds_like(song.notes[i], song.notes[i - (to - from)]) { again = false } } }
+        let raw: Vec<f64> = []
+        let middle = 0.0
+        for i in from..to {
+            let here = song.notes[i]
+            let leap = if i > from { clamp((here.midi - song.notes[i - 1].midi) / 5.0, -0.6, 1.0) } else { 0.0 }
+            let falls = if i + 1 < to && song.notes[i + 1].midi < here.midi { 0.2 } else { 0.0 }
+            let long = clamp((here.len / usual).log2(), -1.0, 1.4)
+            let faint = if here.vowel is .Some(v) { if among("|AX|@|i*|u*|", v.name) { 0.7 } else { 0.0 } } else { 0.8 }
+            let w = 0.45 * leap + falls + 0.40 * long + 0.05 * (here.midi - mean) - faint
+            raw.push(w)
+            middle += w / count
+        }
+        for w in raw { out.push(clamp(1.1 * (w - middle) + (if again { 0.25 } else { 0.0 }), -1.0, 1.0)) }
+        from = to
+    }
+    out
+}
+
+/// Decides every note's effort. Without a measured curve it also moves the notes to where he would sing them.
+priv fn perform(mut song: Song, voice: Voice) -> Vec<Act> {
+    let n = song.notes.len()
+    let out: Vec<Act> = []
+    if song.curve.len() > 0 {
+        let weights: Vec<f64> = if voice.flesh > 0.0 { weigh(song) } else { [] }
+        for i in 0..n {
+            let weight = if voice.flesh > 0.0 { weights[i] * voice.flesh } else { 0.0 }
+            out.push(Act { effort: clamp(song.notes[i].loud * (1.0 + 0.10 * weight), 0.15, 1.0), scoop: 0.0, weight })
+        }
+        return out
+    }
+    let at: Vec<f64> = []
+    let len: Vec<f64> = []
+    let joined: Vec<bool> = []
+    for i in 0..n {
+        joined.push(i > 0 && (song.notes[i - 1].at + song.notes[i - 1].len - song.notes[i].at).abs() < 0.000001)
+    }
+    for i in 0..n {
+        let first = i
+        while joined[first] { first -= 1 }
+        let last = i
+        while last + 1 < n && joined[last + 1] { last += 1 }
+        let from = song.notes[first].at
+        let here = song.notes[i].at
+        let size = song.notes[i].len
+        let pos = (here + size * 0.5 - from) / (song.notes[last].at + song.notes[last].len - from)
+        let strong = match beat_kind((here - song.start) / song.beat) { 1 => 1.0, 2 => 0.5, _ => 0.0 }
+        let long = least(size / song.beat / 2.0, 1.0)
+        let mean = 0.0
+        for k in first..last + 1 { mean += song.notes[k].midi }
+        mean /= (last - first + 1).to_f64()
+        let lean = 0.14 * strong + 0.12 * long + 0.10 * (PI * pos).sin() + 0.02 * (song.notes[i].midi - mean) - 0.14
+        let effort = clamp(song.notes[i].loud + 1.6 * voice.feel * lean, 0.15, 1.0)
+        // He drags behind the beat, except when he starts a phrase.
+        let drag = (if i == first { 0.008 } else { 0.026 }) * voice.feel
+        let begin = swing(song, here) + drag
+        let scoop = if song.notes[i].vowel.is_none() { 0.0 } else { voice.feel * (long * 0.5 + 2.2 * long * strong + (if i == first { 0.7 } else { 0.0 })) }
+        at.push(begin)
+        len.push(swing(song, here + size) + drag - begin)
+        if joined[i] { len[i - 1] = begin - at[i - 1] }
+        out.push(Act { effort, scoop })
+    }
+    for i in 0..n {
+        song.notes[i].at = at[i]
+        song.notes[i].len = len[i]
+    }
+    out
+}
+
+priv fn tap_of(s: Sound) -> Sound {
+    if !among("|T|D|", s.name) { return s.clone() }
+    let p = find_sound("r_") ?? s.phone
+    p.dur = 0.032
+    Sound { name: "D", phone: p }
+}
+
+/// In sung English a `t` between two vowels is a tap of the tongue, not a stop: `little`, `bit of`.
+priv fn tap_ts(mut song: Song) {
+    for i in 1..song.notes.len() {
+        if (song.notes[i - 1].at + song.notes[i - 1].len - song.notes[i].at).abs() > 0.02 { continue }
+        let before = song.notes[i - 1].coda.len()
+        let after = song.notes[i].onset.len()
+        if before == 1 && after == 0 && song.notes[i].vowel.is_some() { song.notes[i - 1].coda = [tap_of(song.notes[i - 1].coda[0])] }
+        if before == 0 && after == 1 {
+            if song.notes[i].vowel is .Some(v) {
+                if among("|AX|IH|ER|", v.name) { song.notes[i].onset = [tap_of(song.notes[i].onset[0])] }
+            }
+        }
+    }
+}

@@ -1,0 +1,668 @@
+namespace vavrik
+
+// Turns notes into the slow movements of a throat: where the tongue is, how
+// hard the cords press, when air hisses. The synth then makes the sound.
+
+/// Control frames per second.
+priv const CR: f64 = 1000.0
+
+@derive(Copy)
+pub struct Frame {
+    f: [f64; 3] = [500.0, 1500.0, 2500.0],
+    bw: [f64; 3] = [80.0, 100.0, 150.0],
+    voice: f64 = 0.0, breath: f64 = 0.0, nasal: f64 = 0.0, shut: f64 = 0.0,
+    hz: f64 = 200.0, rd: f64 = 1.0, croak: f64 = 0.0, sac: f64 = 0.0,
+    /// Which harmonic whistles, and how loudly.
+    partial: f64 = 0.0, whistle: f64 = 0.0,
+    /// Place, gap and progress of the consonant gestures under way. Neighbours overlap, and each keeps its own
+    /// slot from start to end: a tongue that jumped from one to the other would crack.
+    grip: [[f64; 3]; 3] = [[0.0, 0.0, 0.0]; 3]
+}
+
+priv fn lerp3(a: [f64; 3], b: [f64; 3], u: f64) -> [f64; 3] { [lerp(a[0], b[0], u), lerp(a[1], b[1], u), lerp(a[2], b[2], u)] }
+
+priv fn between(a: Frame, b: Frame, u: f64) -> Frame {
+    Frame {
+        f: lerp3(a.f, b.f, u), bw: lerp3(a.bw, b.bw, u), voice: lerp(a.voice, b.voice, u), breath: lerp(a.breath, b.breath, u),
+        nasal: lerp(a.nasal, b.nasal, u), shut: lerp(a.shut, b.shut, u), hz: lerp(a.hz, b.hz, u), rd: lerp(a.rd, b.rd, u),
+        croak: lerp(a.croak, b.croak, u), sac: lerp(a.sac, b.sac, u), partial: lerp(a.partial, b.partial, u),
+        whistle: lerp(a.whistle, b.whistle, u), grip: a.grip
+    }
+}
+
+/// A hiss or burst, rendered separately from the voiced throat.
+@derive(Copy)
+pub struct Hiss {
+    /// How hard its puff of air hits the microphone.
+    thump: f64,
+    at: f64, len: f64, attack: f64, release: f64, level: f64, bands: Bands, voiced: bool,
+    /// Where in the mouth the air rushes, 0 for nowhere in particular.
+    place: f64 = 0.0
+}
+
+/// When each sound starts and ends.
+pub struct Mark { name: str, t0: f64, t1: f64 }
+
+pub struct Plan { frames: Vec<Frame>, hisses: Vec<Hiss>, marks: Vec<Mark>, knocks: Vec<Knock> }
+
+priv struct Seg {
+    name: str, p: Phone, t0: f64, t1: f64, a: [f64; 3], b: [f64; 3], loud: f64, last: bool,
+    /// How much the balance raised its noise.
+    lift: f64,
+    /// How far the voice rings on into a hard stop, 0 at either end of a breath.
+    ring: f64 = 0.0,
+    /// How long the mouth may take to close for it and to open again, at most: the sounds beside it need their share.
+    closing: f64 = 1.0, opening: f64 = 1.0
+}
+
+priv fn is_stop(k: Kind) -> bool { k is .Stop | .Affricate }
+
+priv fn length(p: Phone, last: bool) -> f64 {
+    p.dur + (if p.kind == Kind.Stop { if last && p.voice == 0.0 { most(p.breath, 0.05) } else { p.breath } } else { 0.0 })
+}
+
+priv fn lengths(s: Vec<Sound>, last: bool) -> f64 {
+    let sum = 0.0
+    for i in 0..s.len() { sum += length(s[i].phone, last && i + 1 == s.len()) }
+    sum
+}
+
+priv fn add_seg(mut v: Vec<Seg>, voice: Voice, s: Sound, t0: f64, t1: f64, loud: f64, last: bool) {
+    let p = s.phone
+    let even: (f64, f64) = if voice.tract && voice.studio > 0.5 { evened_open(s.name) } else if voice.tract { evened(s.name) } else { (0.0, 0.0) }
+    p.voice *= std.f64.pow(10.0, 0.05 * even.0 * voice.clear)
+    let lift = std.f64.pow(10.0, 0.05 * even.1 * voice.clear)
+    p.noise *= lift
+    if voice.flesh > 0.0 {
+        let hush = std.f64.pow(10.0, 0.05 * hushed(s.name) * voice.flesh)
+        p.noise *= hush
+        // An `h` is made at the cords, not in a gap of the mouth.
+        if s.name == "HH" { p.breath *= hush }
+    }
+    // Singers hardly get quieter on `n`, `m` and `r`; his words had a hole at each one.
+    if p.kind == Kind.Nasal { p.voice *= 1.0 + 0.5 * voice.flow }
+    if p.kind == Kind.Trill { p.voice *= 1.0 + 0.4 * voice.flow }
+    match p.kind {
+        // The cords hum on behind a mouth that is not quite shut.
+        .Stop | .Affricate if p.voice > 0.0 => {
+            p.voice = lerp(p.voice, 0.7, voice.clear)
+            p.gap = lerp(p.gap, 0.08, voice.clear)
+        }
+        .Nasal => p.gap = lerp(p.gap, 0.05, voice.clear)
+        // His `o` closes up into `u` unless he opens his mouth for it.
+        .Vowel if s.name == "o_" => {
+            p.f[0] += 70.0 * voice.clear
+            p.to[0] += 70.0 * voice.clear
+        }
+        // The two upper rings of his `e` lay so close that they fused into one hard peak near 3 kHz.
+        .Vowel if s.name == "e_" => {
+            p.f[1] -= 190.0 * voice.life
+            p.to[1] -= 190.0 * voice.life
+        }
+        // A tap of the tongue, not a stop.
+        .Trill => p.gap = lerp(p.gap, 0.3, voice.clear)
+        _ => {}
+    }
+    v.push(Seg { name: s.name.clone(), p, t0, t1, a: p.f, b: p.to, loud, last, lift })
+}
+
+priv fn is_english(s: Vec<Sound>) -> bool {
+    for x in s { if x.name.byte(0) < 65 || x.name.byte(0) > 90 { return false } }
+    true
+}
+
+/// Lays the sounds of one breath, notes from..to, end to end.
+priv fn layout(notes: Vec<Note>, from: u64, to: u64, voice: Voice, acts: Vec<Act>) -> Vec<Seg> {
+    let v: Vec<Seg> = []
+    let t = notes[from].at - lengths(notes[from].onset, false)
+    for s in notes[from].onset {
+        let d = length(s.phone, false)
+        add_seg(mut v, voice, s, t, t + d, acts[from].effort, false)
+        t += d
+    }
+    for i in from..to {
+        let more = i + 1 < to
+        let at = notes[i].at
+        let loud = acts[i].effort
+        let end = if more { notes[i + 1].at } else { at + notes[i].len }
+        let coda = notes[i].coda.len()
+        let onset: u64 = if more { notes[i + 1].onset.len() } else { 0 }
+        let fixed = lengths(notes[i].coda, !more) + (if more { lengths(notes[i + 1].onset, false) } else { 0.0 })
+        // Consonants borrow time from the vowel, but the vowel carries the word.
+        // English piles them up: a pile gets more room, and a stop inside it is only half said.
+        let anglo = is_english(notes[i].coda) && (!more || is_english(notes[i + 1].onset))
+        let pile = coda + onset
+        let room = if anglo { least(0.38 + 0.06 * (if pile > 0 { pile - 1 } else { 0 }).to_f64(), 0.56) } else { 0.38 }
+        let brief: Vec<f64> = []
+        let saved = 0.0
+        for j in 0..coda {
+            let stops = notes[i].coda[j].phone.kind == Kind.Stop
+            // The same stop ending one word and starting the next is said once.
+            let twice = anglo && j + 1 == coda && stops && onset > 0 && notes[i + 1].onset[0].name == notes[i].coda[j].name
+            let b = if twice { 0.0 } else if anglo && stops && (j + 1 < coda || onset > 0) { 0.55 } else { 1.0 }
+            brief.push(b)
+            saved += (1.0 - b) * length(notes[i].coda[j].phone, !more && j + 1 == coda)
+        }
+        let need = fixed - saved
+        let k = least((room + 0.05 * voice.studio) * (end - at) / most(need, 0.000000001), 1.0)
+        let stop_at = end - need * k
+        if notes[i].vowel is .Some(s) { add_seg(mut v, voice, s, at, stop_at, loud, false) } else {
+            let z = v.len() - 1
+            v[z].t1 = stop_at
+        }
+        t = stop_at
+        for j in 0..coda {
+            let last = !more && j + 1 == coda
+            let d = length(notes[i].coda[j].phone, last) * k * brief[j]
+            if d == 0.0 { continue }
+            add_seg(mut v, voice, notes[i].coda[j], t, t + d, loud, last)
+            t += d
+        }
+        for j in 0..onset {
+            let d = length(notes[i + 1].onset[j].phone, false) * k
+            add_seg(mut v, voice, notes[i + 1].onset[j], t, t + d, acts[i + 1].effort, false)
+            t += d
+        }
+    }
+    if voice.life > 0.0 && v.len() > 2 { for i in 1..v.len() - 1 { if (v[i].p.kind == Kind.Stop || v[i].p.kind == Kind.Fricative) && !v[i].last { v[i].ring = voice.life * (if among("|K|P|k|p|", v[i].name) { 0.35 } else { 0.8 }) } } }
+    for i in 0..v.len() {
+        if i > 0 { v[i].closing = 0.5 * (v[i - 1].t1 - v[i - 1].t0) }
+        if i + 1 < v.len() { v[i].opening = 0.4 * (v[i + 1].t1 - v[i + 1].t0) }
+    }
+    // Consonants lean towards the vowels on each side.
+    for i in 0..v.len() {
+        let p = v[i].p
+        if p.kind == Kind.Vowel { continue }
+        let before: Option<[f64; 3]> = .None
+        for j in 0..i { if v[j].p.kind == Kind.Vowel { before = .Some(v[j].p.to) } }
+        let after: Option<[f64; 3]> = .None
+        for j in i + 1..v.len() {
+            if v[j].p.kind == Kind.Vowel {
+                after = .Some(v[j].p.f)
+                break
+            }
+        }
+        let a = before ?? (after ?? p.f)
+        let b = after ?? (before ?? p.f)
+        if voice.tract && p.place > 0.0 && p.kind != Kind.Glide {
+            // A real mouth keeps moving from vowel to vowel while something else pinches it.
+            // Only soft consonants raise the whole tongue.
+            let soft = if p.f[1] > 1900.0 { 0.7 } else { 0.0 }
+            v[i].a = lerp3(a, [290.0, 2230.0, 2950.0], soft)
+            v[i].b = lerp3(b, [290.0, 2230.0, 2950.0], soft)
+        } else {
+            let side = if p.kind == Kind.Fricative && p.bands.n == 0 { 1.0 } else { 0.4 * p.lean }
+            v[i].a = [lerp(p.f[0], a[0], side), lerp(p.f[1], a[1], p.lean), lerp(p.f[2], a[2], side)]
+            v[i].b = [lerp(p.f[0], b[0], side), lerp(p.f[1], b[1], p.lean), lerp(p.f[2], b[2], side)]
+        }
+    }
+    v
+}
+
+priv fn hold(t: f64, from: f64, to: f64, on: f64, off: f64) -> f64 { smooth((t - from + on) / on) * (1.0 - smooth((t - to) / off)) }
+
+/// How long a mouth takes to close for a sound and to open again, in seconds. Averages over three songs; the
+/// smooth curve takes about half as long again as the 10 to 90 % that was measured.
+priv fn pace(k: Kind) -> (f64, f64) {
+    match k {
+        .Stop | .Affricate => (0.060, 0.042)
+        .Trill => (0.055, 0.055)
+        .Nasal => (0.066, 0.060)
+        .Fricative => (0.060, 0.042)
+        _ => (0.050, 0.050)
+    }
+}
+
+/// How far a sound has narrowed the mouth at time t.
+priv fn seg_grip(s: Seg, t: f64, clear: f64, flow: f64) -> [f64; 3] {
+    let p = s.p
+    if p.place == 0.0 { return [0.0, 0.0, 0.0] }
+    let r = seg_release(s)
+    if flow > 0.0 && p.kind != Kind.Vowel {
+        let (shut, open) = pace(p.kind)
+        let plain: (f64, f64) = match p.kind { .Stop | .Affricate => (0.026, 0.016), .Trill => (0.010, 0.010), .Nasal => (0.028, lerp(0.024, 0.045, clear)), _ => (0.028, 0.024) }
+        let on = most(least(lerp(plain.0, shut, flow), s.closing), 0.010)
+        let off = most(least(lerp(plain.1, open, flow), s.opening), 0.010)
+        return match p.kind {
+            .Stop => [p.place, most(p.gap, 0.10 * s.ring), hold(t, s.t0, r, on, off)]
+            .Affricate => if t < r { [p.place, if p.voice > 0.2 { 0.08 } else { 0.002 }, hold(t, s.t0, r, on, off)] } else { [p.place, 0.12, 1.0 - smooth((t - s.t1 + 0.01) / (off + 0.01))] }
+            // The tip of the tongue swings up and back in one movement.
+            .Trill => [p.place, lerp(p.gap, 0.55, flow), lerp(seg_gates(s, clamp(t, s.t0, s.t1))[3] / 0.35, 1.0, flow) * hold(t, lerp(s.t0, s.t1, 0.45), lerp(s.t0, s.t1, 0.55), on, off)]
+            _ => [p.place, p.gap, hold(t, s.t0, s.t1, on, off)]
+        }
+    }
+    match p.kind {
+        .Stop => [p.place, most(p.gap, 0.10 * s.ring), hold(t, s.t0, r, 0.026, 0.016)]
+        .Affricate => if t < r { [p.place, if p.voice > 0.2 { 0.08 } else { 0.002 }, hold(t, s.t0, r, 0.026, 0.016)] } else { [p.place, 0.12, 1.0 - smooth((t - s.t1 + 0.01) / 0.03)] }
+        .Trill => [p.place, p.gap, seg_gates(s, clamp(t, s.t0, s.t1))[3] / 0.35 * hold(t, s.t0, s.t1, 0.01, 0.01)]
+        .Vowel => [p.place, p.gap, hold(t, s.t0 + 0.02, s.t1 - 0.02, 0.03, 0.03)]
+        .Nasal => [p.place, p.gap, hold(t, s.t0, s.t1, 0.028, lerp(0.024, 0.045, clear))]
+        _ => [p.place, p.gap, hold(t, s.t0, s.t1, 0.028, 0.024)]
+    }
+}
+
+priv fn seg_shape(s: Seg, t: f64) -> [f64; 3] {
+    // A sung diphthong holds its first half and closes late.
+    let u = if s.p.kind == Kind.Vowel {
+        let d = least(s.t1 - s.t0, 0.36)
+        smooth((t - (s.t1 - d * 0.8)) / (d * 0.7))
+    } else { smooth(clamp((t - s.t0) / (s.t1 - s.t0), 0.0, 1.0)) }
+    lerp3(s.a, s.b, u)
+}
+
+priv fn seg_release(s: Seg) -> f64 {
+    let d = s.t1 - s.t0
+    match s.p.kind {
+        .Stop => s.t0 + d * s.p.dur / length(s.p, s.last)
+        .Affricate => s.t0 + d * 0.4
+        _ => s.t0
+    }
+}
+
+/// Voicing, breath, nasal opening and mouth closure at time t.
+priv fn seg_gates(s: Seg, t: f64) -> [f64; 4] {
+    let p = s.p
+    match p.kind {
+        .Vowel | .Glide => [p.voice, p.breath, p.nose, 0.3 * p.nose]
+        .Nasal => [p.voice, 0.0, 1.0, 0.15]
+        .Fricative if s.ring > 0.0 && p.voice == 0.0 && p.bands.n > 0 => {
+            let on = 0.8 * (-most(t - s.t0, 0.0) / 0.028).exp()
+            let back = 0.7 * smooth((t - s.t1 + 0.035) / 0.035)
+            [s.ring * most(on, back), 0.0, 0.0, 0.2]
+        }
+        .Fricative => if p.bands.n == 0 { [0.0, 0.8 * p.breath, 0.0, 0.0] } else { [p.voice, 0.0, 0.0, if p.voice > 0.0 { 0.45 } else { 0.0 }] }
+        .Stop | .Affricate => {
+            let closed = t < seg_release(s)
+            let puff = if closed || p.kind == Kind.Affricate { 0.0 } else { 0.55 }
+            if s.ring > 0.0 && p.voice == 0.0 {
+                // Inside a breath the cords ring on into the closure and are back before the puff of air is over.
+                let after = seg_release(s)
+                let hum = 0.85 * (-most(t - s.t0, 0.0) / 0.030).exp() + 0.14
+                let back = 0.6 * smooth((t - after) / most(s.t1 - after, 0.008))
+                return [s.ring * (if closed { hum } else { most(back, 0.14) }), puff, 0.0, if closed { 0.6 } else { 0.3 }]
+            }
+            [if closed { p.voice } else { least(p.voice * 1.4, most(p.voice, 0.8)) }, puff, 0.0, if closed { 1.0 } else { 0.3 }]
+        }
+        .Trill => {
+            let d = s.t1 - s.t0
+            let taps = if d > 0.07 { 2.0 } else { 1.0 }
+            let h = 0.5 - 0.5 * (2.0 * PI * ((t - s.t0) / d) * taps).cos()
+            let hit = h * h
+            [p.voice * (1.0 - 0.6 * hit), 0.0, 0.0, 0.35 * hit]
+        }
+    }
+}
+
+/// Where the first resonance sits on a high note, in multiples of the note.
+priv const BELT: f64 = 1.14
+/// How far up a man's voice a note lies, 0 to 1: from F#3, where covering starts, to G4, where it is complete.
+priv fn covering(hz: f64) -> f64 { smooth((69.0 + 12.0 * (hz / 440.0).log2() - 54.0) / 13.0) }
+/// How much a covered vowel closes, how much it darkens, and how much softer the cords meet.
+priv const CLOSE: f64 = 0.05
+priv const DARK: f64 = 0.05
+priv const SOFTER: f64 = 0.35
+
+/// Ears hurt first between 2 and 5 kHz, and cords that slam shut on a high note put most of their force there.
+/// How much more gently they meet at the top, and how far a bright vowel is rounded out of that band.
+priv const EASE: f64 = 0.6
+priv const ROUNDED: f64 = 0.10
+
+/// How tightly the cords may ever press, see the glottis, and how much less at the top. Any tighter and they slam: a buzz up to 15 kHz.
+priv const TIGHTEST: f64 = 0.75
+priv const LOOSER: f64 = 0.35
+
+/// How much the mouth darkens on high notes. Pressing the cords instead made him yell.
+priv const COVER: f64 = 0.11
+
+priv fn add_hisses(v: Vec<Seg>, voice: Voice, mut out: Vec<Hiss>) {
+    for s in v {
+        if s.p.bands.n == 0 { continue }
+        // The back of the tongue strikes wherever the vowel already holds it.
+        let shift = if s.p.f[1] == 1500.0 { clamp(s.b[1] / 1500.0, 0.62, 1.5) } else { 1.0 }
+        // The headset cut off the top of an `s`, so his sat low, close to a `th`. A good microphone lets it sit where it belongs.
+        let up = if among("|S|Z|s|z|ts|", s.name) { 1.0 + 0.32 * voice.studio * clamp((voice.scale - 0.95) / 0.3, 0.0, 1.0) } else { 1.0 }
+        let bands = s.p.bands
+        for k in 0..bands.n {
+            bands.at[k] = bands.at[k] * shift * up
+            bands.wide[k] = bands.wide[k] * shift * up
+        }
+        let level = s.p.noise * (0.55 + 0.6 * s.loud)
+        let r = seg_release(s)
+        let base = Hiss { thump: 0.0, at: r, len: 0.0, attack: 0.0, release: 0.0, level: 0.0, bands, voiced: s.p.voice > 0.0, place: s.p.place }
+        match s.p.kind {
+            .Stop => {
+                let tail = most(s.t1 - r, 0.012)
+                let a = level * (if s.last { 0.8 } else { 0.65 })
+                let b = level * 0.38
+                out.push(Hiss { len: 0.016, attack: 0.001, release: 0.012, level: a, thump: a / s.lift, ..base })
+                out.push(Hiss { at: r + 0.003, len: tail + 0.008, attack: 0.004, release: tail * 0.8, level: b, thump: b / s.lift, ..base })
+            }
+            .Affricate => {
+                out.push(Hiss { len: 0.014, attack: 0.001, release: 0.011, level: level * 0.6, thump: level * 0.6 / s.lift, ..base })
+                out.push(Hiss { len: s.t1 - r + 0.012, attack: 0.008, release: 0.03, level, thump: level / s.lift, ..base })
+            }
+            _ => out.push(Hiss { at: s.t0 - 0.012, len: s.t1 - s.t0 + 0.024, attack: 0.032, release: 0.034, level, thump: level / s.lift, ..base })
+        }
+    }
+}
+
+/// In is a bright gasp that swells and stops short; out is dark and trails away.
+priv fn air_hiss(b: Breath) -> Hiss {
+    if b.out {
+        Hiss {
+            at: b.at, len: b.len, attack: 0.15 * b.len, release: 0.8 * b.len, level: b.loud, voiced: false, thump: b.loud,
+            bands: Bands { n: 3, at: [650.0, 1500.0, 2700.0], wide: [500.0, 900.0, 1400.0], strong: [1.0, 0.7, 0.25] }
+        }
+    } else {
+        Hiss {
+            at: b.at, len: b.len, attack: 0.75 * b.len, release: 0.2 * b.len, level: b.loud, voiced: false, thump: b.loud,
+            bands: Bands { n: 3, at: [1250.0, 2500.0, 4300.0], wide: [600.0, 900.0, 1800.0], strong: [0.8, 1.0, 0.6] }
+        }
+    }
+}
+
+/// The curve at time t. `near` remembers where the last question was answered.
+priv fn follow(curve: Vec<Point>, t: f64, mut near: u64) -> f64 {
+    let i = near
+    while i > 1 && curve[i - 1].t >= t { i -= 1 }
+    while i + 1 < curve.len() && curve[i].t < t { i += 1 }
+    near = i
+    let a = curve[i - 1]
+    let b = curve[i]
+    lerp(a.v, b.v, clamp((t - a.t) / (b.t - a.t), 0.0, 1.0))
+}
+
+priv fn plan(song: Song, acts: Vec<Act>, voice: Voice) -> Plan {
+    let beat = song.beat
+    let n_notes = song.notes.len()
+    let led_by = song.curve.len() > 0
+    let total = 0.0
+    for n in song.notes { total = most(total, n.at + n.len) }
+    let count = ((total + 0.8) * CR).to_u64()
+    let frames: Vec<Frame> = Vec.filled(count, Frame {})
+    let out = Plan { frames: [], hisses: [], marks: [], knocks: [] }
+    let rng = Rng.new(voice.seed + 77)
+    let whim = Rng.new(voice.seed + 400)
+    let near: u64 = 1
+    let start: u64 = 0
+    let life = voice.life
+    let sway = Unrest.new(voice.seed + 501, 1.6, CR)
+    let lungs = Unrest.new(voice.seed + 504, 3.0, CR)
+    let jaw_of = Unrest.new(voice.seed + 505, 2.6, CR)
+    let tongue_of = Unrest.new(voice.seed + 506, 3.2, CR)
+    let lips_of = Unrest.new(voice.seed + 507, 2.2, CR)
+    while start < n_notes {
+        let p0 = start
+        let p1 = start + 1
+        while p1 < n_notes && song.notes[p1].at - (song.notes[p1 - 1].at + song.notes[p1 - 1].len) < 0.02 { p1 += 1 }
+        start = p1
+        let v = layout(song.notes, p0, p1, voice, acts)
+        add_hisses(v, voice, mut out.hisses)
+        let nv = v.len()
+        let from = v[0].t0
+        let to = v[nv - 1].t1
+        let i0 = most((from - 0.03) * CR, 0.0).to_u64()
+        let i1 = std.num.min(((to + 0.12) * CR).to_u64(), count)
+        let first_at = song.notes[p0].at
+        let last_at = song.notes[p1 - 1].at
+        let last_len = song.notes[p1 - 1].len
+
+        let semis = song.notes[p0].midi
+        let stepped = semis
+        let speed = 0.0
+        let wander = 0.0
+        let air: f64 = 0.0
+        let push = acts[p0].effort * 0.7
+        let partial: f64 = 8.0
+        let mood = song.notes[p0].push
+        let whims: Vec<[f64; 4]> = []
+        for _ in p0..p1 {
+            let w: [f64; 4] = [0.0; 4]
+            for k in 0..4u64 { w[k] = whim.next() * voice.alive }
+            whims.push(w)
+        }
+        let quirk = whims[0]
+        let cur: u64 = 0
+        let now = p0
+        let led_note = p0
+        let tail = least(0.45 * last_len, 0.42)
+        // Where his larynx is, and how fast it moves.
+        let larynx = song.notes[p0].midi - 0.9
+        let drive: f64 = 0.0
+        let weight = acts[p0].weight
+        let turn: f64 = 0.0
+        for i in i0..i1 {
+            let t = i.to_f64() / CR
+            while cur + 1 < nv && t >= v[cur].t1 { cur += 1 }
+            while now + 1 < p1 && t >= song.notes[now + 1].at - 0.075 { now += 1 }
+            let kind = v[cur].p.kind
+            let n_at = song.notes[now].at
+            let n_len = song.notes[now].len
+            let n_loud = acts[now].effort
+
+            let f = seg_shape(v[cur], t)
+            let bw = v[cur].p.bw
+            let g = seg_gates(v[cur], t)
+            for side in 0..2u64 {
+                if cur + side == 0 || cur + side >= nv { continue }
+                let l = cur + side - 1
+                let r = cur + side
+                let lk = v[l].p.kind
+                let rk = v[r].p.kind
+                let edge = v[l].t1
+                let ld = v[l].t1 - v[l].t0
+                let rd = v[r].t1 - v[r].t0
+                let lv = lk == Kind.Vowel
+                let rv = rk == Kind.Vowel
+                let w = (if lv && !rv { v[r].p.glide } else if rv && !lv { v[l].p.glide } else { 0.03 }) * (1.0 + 0.7 * voice.studio) * (1.0 + 0.35 * voice.flow)
+                let brisk = 0.012 + 0.010 * voice.flow
+                let before = least(if lv || lk == Kind.Glide { w } else { brisk }, 0.45 * ld)
+                let after = least(if rv || rk == Kind.Glide { w } else { brisk }, 0.45 * rd)
+                if t > edge - before && t < edge + after {
+                    let u = smooth((t - edge + before) / (before + after))
+                    f = lerp3(seg_shape(v[l], edge - before), seg_shape(v[r], edge + after), u)
+                    bw = lerp3(v[l].p.bw, v[r].p.bw, u)
+                }
+                // The mouth snaps shut for a stop and opens gently elsewhere.
+                let q = if voice.flow > 0.0 && lk != Kind.Nasal && rk != Kind.Nasal {
+                    least(least(if is_stop(lk) || is_stop(rk) { lerp(0.005, 0.011, voice.flow) } else { lerp(0.009, 0.016, voice.flow) }, 0.4 * ld), 0.4 * rd)
+                } else if is_stop(lk) || is_stop(rk) { 0.005 } else if lk == Kind.Nasal || rk == Kind.Nasal {
+                    least(least(lerp(0.009, 0.028, voice.clear) * (1.0 + 0.5 * voice.flow), 0.45 * ld), 0.45 * rd)
+                } else { 0.009 }
+                if (t - edge).abs() < q {
+                    let u = smooth((t - edge + q) / (2.0 * q))
+                    let x = seg_gates(v[l], edge - q)
+                    let y = seg_gates(v[r], edge + q)
+                    for k in 0..4u64 { g[k] = lerp(x[k], y[k], u) }
+                }
+            }
+
+            // A mouth never quite arrives: the shorter the vowel, the more it keeps of the sounds around it.
+            if voice.studio > 0.0 && kind == Kind.Vowel {
+                let own = v[cur].p.f
+                let a = if cur > 0 && v[cur - 1].p.f[1] > 0.0 { v[cur - 1].p.f } else { own }
+                let b = if cur + 1 < nv && v[cur + 1].p.f[1] > 0.0 { v[cur + 1].p.f } else { own }
+                let d = v[cur].t1 - v[cur].t0
+                let u = clamp((t - v[cur].t0) / d, 0.0, 1.0)
+                let pull = voice.studio * (0.30 + 0.16 * voice.flow) * (1.0 - 0.5 * acts[now].weight) * (-d / 0.16).exp()
+                f[0] = lerp(f[0], lerp(a[0], b[0], u), pull)
+                f[1] = lerp(f[1], lerp(a[1], b[1], u), pull * (1.0 - 0.5 * (1.0 - (2.0 * u - 1.0).abs())))
+            }
+
+            // The tongue still remembers the last vowel and is already on its way to the next one.
+            if voice.flow > 0.0 && kind == Kind.Vowel {
+                let u = clamp((t - v[cur].t0) / (v[cur].t1 - v[cur].t0), 0.0, 1.0)
+                let past = 0.10 * voice.flow * (1.0 - smooth(u / 0.55))
+                let coming = 0.14 * voice.flow * smooth((u - 0.35) / 0.65)
+                for k in (if cur > 3 { cur - 3 } else { 0 })..cur { if v[k].p.kind == Kind.Vowel && (k + 1 == cur || v[k + 1].p.kind != Kind.Vowel) { f = lerp3(f, [f[0], v[k].p.to[1], f[2]], past) } }
+                for k in cur + 1..std.num.min(cur + 4, nv) {
+                    if v[k].p.kind == Kind.Vowel {
+                        f = lerp3(f, [lerp(f[0], v[k].p.f[0], 0.5), v[k].p.f[1], v[k].p.f[2]], coming)
+                        break
+                    }
+                }
+            }
+
+            // The nose opens before the lips meet, so an `m` never starts with a hole and a burst.
+            for k in (if cur > 0 { cur - 1 } else { 0 })..std.num.min(cur + 2, nv) {
+                if v[k].p.kind == Kind.Nasal {
+                    let early = lerp(0.045, 0.080, voice.flow)
+                    let late = lerp(0.03, 0.055, voice.flow)
+                    let open = smooth((t - v[k].t0 + early) / early) * (1.0 - smooth((t - v[k].t1) / late))
+                    g[2] = most(g[2], voice.clear * open)
+                }
+            }
+
+            let age = t - n_at
+            let feel = voice.feel
+            let long = n_len > 1.2 * beat
+            // Notes sung in one breath share one effort: only the first is struck afresh.
+            let joined = voice.alive > 0.0 && now > p0 && n_at - song.notes[now - 1].at - song.notes[now - 1].len < 0.08
+            let own = if joined { 0.35 } else { 1.0 }
+            let through = clamp((t - first_at) / most(last_at + last_len - first_at, 0.1), 0.0, 1.0)
+            let arc = 1.0 + voice.alive * (0.09 * smooth(through / 0.35) - 0.24 * smooth((through - 0.45) / 0.55))
+            let rise = smooth((t - from + 0.015) / 0.05)
+            let fall = if led_by { 1.0 - smooth((t - to + 0.03) / 0.08) } else { 1.0 - smooth((t - to + 0.08) / 0.18) }
+            let ending = if led_by { 0.0 } else { smooth((t - to + tail) / tail) }
+            let opening = 1.0 - smooth((t - first_at) / 0.2)
+
+            // Pitch: heavy, lazy glides, a scoop into the note, a sag off the end.
+            // Short notes leave no time to be lazy.
+            let hurry = clamp(0.5 / n_len, 1.0, 2.2)
+            let om = hurry * 2.0 * PI * (5.6 - 2.0 * feel) * (1.0 + 4.0 * voice.wire)
+            speed += (om * om * (song.notes[now].midi - semis) - 2.0 * 0.95 * om * speed) / CR
+            semis += speed / CR
+            let great = n_len > 2.4 * beat
+            let scoop = 0.0
+            let sag = 0.0
+            let vib = 0.0
+            let line = semis
+            // A measured performance replaces his own slides, sag and vibrato.
+            if led_by {
+                while led_note + 1 < p1 && song.notes[led_note + 1].at <= t + 0.025 { led_note += 1 }
+                stepped += (song.notes[led_note].midi - stepped) * 0.09
+                line = lerp(if voice.wire == 0.0 { follow(song.curve, t, mut near) } else { stepped }, stepped, voice.deadpan * (1.0 - 0.25 * voice.alive))
+            } else {
+                scoop = -acts[now].scoop * (1.0 - smooth((age + 0.05) / ((0.13 + 0.11 * feel) / hurry)))
+                sag = -(0.8 + 2.4 * feel) * ending * ending
+                if great { vib = smooth((age / n_len - 0.35) / 0.4) * voice.vibrato * (1.0 - 0.6 * ending) * (1.0 - 0.5 * voice.overtone) }
+            }
+            // Muscles pull the pitch to the next note: a small dip away first, then past it and back.
+            let shake = 0.0
+            if life > 0.0 {
+                let lead = 0.055 / hurry
+                let goal_note = if now + 1 < p1 && t >= song.notes[now + 1].at - lead { now + 1 } else if t < n_at - lead && now > p0 { now - 1 } else { now }
+                let goal_at = song.notes[goal_note].midi
+                if goal_note + 1 < p1 {
+                    let until = song.notes[goal_note + 1].at - lead - t
+                    let leap = song.notes[goal_note + 1].midi - goal_at
+                    if until > 0.0 && until < 0.07 { goal_at -= clamp(0.12 * leap, -0.5, 0.5) * smooth(1.0 - until / 0.07) }
+                }
+                let w = 35.0 * hurry
+                drive += (w * w * (goal_at - larynx) - 2.0 * 0.58 * w * drive) / CR
+                larynx += drive / CR
+                // Vibrato comes late, grows, and is never quite even.
+                let deep = smooth((age - 0.24) / 0.35) * smooth((n_len - 0.38) / 0.35) * (1.0 - 0.7 * ending)
+                turn += 2.0 * PI * (5.3 + 0.25 * weight + 0.3 * quirk[1] + 0.5 * smooth(age / 0.9)) / CR
+                shake = 0.38 * (1.0 + 0.45 * weight) * deep * (1.0 + 0.3 * quirk[0]) * turn.sin()
+                let restless = 0.10 * sway.next()
+                let own_line = larynx + shake + restless
+                // What the traced singer did still shows a little: slides and falls he would not think of himself.
+                let traced = if led_by { clamp(follow(song.curve, t, mut near) - stepped, -1.5, 1.5) } else { 0.0 }
+                line = lerp(line, own_line + 0.35 * traced, life)
+                scoop *= 1.0 - life
+                vib *= 1.0 - life
+            }
+            let bored = -1.8 * voice.deadpan * smooth((t - to + 0.11) / 0.13) * smooth((last_len - 0.12) / 0.08)
+            wander += (rng.next() * 0.09 - wander) * 0.02
+            let dip = if g[3] > 0.0 && g[0] > 0.0 { -0.3 * (1.0 - 0.5 * voice.flow) * g[3] } else { 0.0 }
+            let m = line + bored + scoop + sag + vib * (2.0 * PI * 4.6 * age).sin() + wander + dip
+            let tone = m + voice.transpose
+            let hz = 440.0 * std.f64.pow(2.0, (tone - 69.0) / 12.0)
+
+            // The sac fills on held notes and pumps on the beat.
+            let held = kind == Kind.Vowel && t - v[cur].t0 > 0.14 && t < to
+            let want = if held { 1.0 } else { 0.25 }
+            air += (want - air) * (if want > air { 0.005 } else { 0.014 })
+            let pump = (if long && age > 0.0 { 0.5 - 0.5 * (2.0 * PI * age / beat).cos() } else { 0.0 }) * feel * smooth(age / beat - 0.4)
+
+            // Effort moves slowly and drives loudness, brightness and the jaw together.
+            let shape = if long { 0.82 + 0.36 * smooth(age / (0.6 * n_len)) } else { 1.0 }
+            let even = lerp(n_loud, 0.66, 0.75 * voice.deadpan * (1.0 - 0.8 * voice.studio))
+            let goal = even * arc * lerp(1.0, shape, feel * own) * (1.0 - 0.45 * ending)
+            push += (goal - push) * (if led_by { 0.03 } else { 0.014 })
+            weight += (acts[now].weight - weight) * 0.02
+            let hit = own * feel * n_loud * (-most(age, 0.0) / 0.09).exp() * (if age > -0.02 { 1.0 } else { 0.0 })
+            // Words are not equal: the ones he means are louder and brighter than the ones in between.
+            let stress = std.f64.pow(clamp(push / 0.6, 0.5, 1.6), 0.7 * life)
+            let amp = (0.12 + 1.05 * std.f64.pow(push, 1.25)) * stress * (1.0 + 0.30 * hit) * (1.0 - 0.32 * pump) * rise * fall
+            // 35.2 pulses a second is a 64th note at 132 beats a minute.
+            let long_enough = (1.0 - voice.flesh) * lerp(1.0, 0.6 * smooth((n_len - 0.6) / 0.3), voice.clear)
+            let broken = long_enough * voice.pulse * smooth((n_len - 0.17) / 0.06) * smooth((age / n_len - 0.45) / 0.3) * smooth((n_at + n_len - t) / 0.02 + 1.0)
+            amp *= 1.0 - broken * (0.5 - 0.5 * (2.0 * PI * 35.2 * age).cos())
+            let fry = (1.0 - voice.flesh) * voice.fry * (1.0 - 0.6 * voice.clear) * most(1.0 - smooth((t - from - 0.03) / 0.08), smooth((t - to + 0.12) / 0.08))
+            let jaw = 0.90 + 0.22 * push + 0.035 * weight + 0.06 * hit - 0.13 * pump - 0.10 * opening
+            f[0] *= jaw
+            f[1] *= 1.0 - 0.09 * pump
+            mood += (song.notes[now].push * voice.alive - mood) * 0.02
+            for k in 0..4u64 { quirk[k] += (whims[now - p0][k] - quirk[k]) * 0.03 }
+            let strain = most(mood, 0.0)
+            let mumble = most(-mood, 0.0) * (1.0 - 0.6 * voice.clear)
+            // High notes are let go of rather than pushed.
+            let high = voice.alive * most(tone - 65.0, 0.0)
+            let snap = (1.0 - 0.6 * voice.clear) * voice.alive * song.notes[now].crack * smooth((age + 0.01) / 0.02) * (1.0 - smooth((age - 0.05) / 0.03))
+            amp = amp * std.f64.pow(10.0, -0.011 * high) * (1.0 + 0.15 * strain - 0.22 * mumble + 0.07 * quirk[0]) * (1.0 - 0.35 * snap)
+            f[0] *= 1.0 + 0.08 * strain - 0.08 * mumble + (0.02 + 0.05 * voice.studio) * quirk[1]
+            f[1] = lerp(f[1], 1550.0, 0.08 * mumble) * (1.0 + (0.015 + 0.045 * voice.studio) * quirk[2])
+            // Nothing in a living mouth holds still, and the larynx carries the throat up and down with the tune.
+            let ride = life * 0.0035 * clamp(tone - 57.0, -12.0, 12.0)
+            f[0] *= 1.0 + life * (0.045 + 0.020 * voice.flow) * jaw_of.next() + ride
+            f[1] *= 1.0 + life * (0.03 + 0.015 * voice.flow) * tongue_of.next() + ride
+            f[2] *= 1.0 + life * 0.025 * lips_of.next() + ride
+            amp *= std.f64.pow(10.0, life * 0.05 * (0.9 * lungs.next() + 1.6 * shake))
+            let climb = life * smooth((tone - 51.0) / 12.0)
+            let glare = climb * smooth((f[1] - 1500.0) / 500.0)
+            f[1] *= 1.0 - ROUNDED * glare
+            f[2] *= 1.0 - 0.4 * ROUNDED * glare
+            let tube = voice.scale * (1.0 - 0.03 * air * voice.sac)
+            // High notes sit between the note and its second overtone, so both ring and neither stands alone.
+            // Held on the note itself the mouth makes a bare whistle; near the overtone it makes a yell.
+            let round = voice.round * covering(hz)
+            let belt = voice.studio * smooth((tone - 63.0) / 7.0)
+            let top = hz * lerp(1.03, most(least(BELT, 1150.0 / hz), 1.03), belt)
+
+            // Harmonics 8, 9 and 12 spell notes that suit any chord here.
+            let aim = match most(floor(age / (beat / 2.0)), 0.0).to_u64() % 8 { 0 | 4 | 7 => 8.0, 2 | 5 => 12.0, _ => 9.0 }
+            partial += (aim - partial) * 0.03
+            let grip: [[f64; 3]; 3] = [[0.0, 0.0, 0.0]; 3]
+            for k in (if cur > 2 { cur - 2 } else { 0 })..std.num.min(cur + 3, nv) {
+                let x = seg_grip(v[k], t, voice.clear, voice.flow)
+                if x[2] > grip[k % 3][2] { grip[k % 3] = x }
+            }
+            let press = voice.rd + life * 0.5 * (0.6 - push) * (1.0 - climb) + EASE * climb + SOFTER * round + 0.065 * high - 0.95 * (push - 0.6) - 0.2 * hit - 0.3 * strain + 0.6 * mumble + 0.12 * quirk[3] + 0.5 * opening + 0.8 * ending + 0.25 * pump
+            // However hard he sings, the cords need a moment to close, and more of it on high notes.
+            let soft = TIGHTEST + LOOSER * climb
+            let yielding = soft + 0.12 * (1.0 + ((press - soft) / 0.12).exp()).ln()
+            let fresh = Frame {
+                f: [most(f[0] * tube * (1.0 - CLOSE * round), top), most(f[1] * tube * (1.0 - COVER * belt - DARK * round), top * 1.35), f[2] * voice.scale * (1.0 - COVER * belt - 0.5 * DARK * round)],
+                bw,
+                voice: g[0] * amp,
+                breath: g[1] * rise * fall + 0.10 * mumble * g[0] * amp,
+                nasal: most(g[2], voice.nasal * (1.0 - g[3])),
+                shut: g[3],
+                hz,
+                rd: lerp(press, yielding, voice.flesh),
+                croak: least(song.notes[now].croak + voice.croak * (0.35 + 0.75 * hit + 0.5 * push + 0.5 * ending) + fry + 0.4 * broken + snap + 0.2 * most(strain - 0.5, 0.0), 1.0),
+                sac: air * voice.sac * (1.0 + 0.4 * pump),
+                partial,
+                whistle: if held && great { voice.overtone * smooth(age / beat - 0.5) * (1.0 - ending) } else { 0.0 },
+                grip
+            }
+            // A new phrase may start while the last one is still fading.
+            frames[i] = if frames[i].voice > 0.0 { between(frames[i], fresh, smooth((i - i0).to_f64() / CR / 0.035)) } else { fresh }
+        }
+        for s in v { out.marks.push(Mark { name: s.name.clone(), t0: s.t0, t1: s.t1 }) }
+    }
+    out.frames = move frames
+    out
+}

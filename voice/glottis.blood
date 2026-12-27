@@ -1,0 +1,65 @@
+namespace vavrik
+
+/// One cycle of the Liljencrants-Fant model, shaped by a single tension value:
+/// rd 0.5 is pressed and buzzy, 1.0 is ordinary, 2.5 is breathy and soft.
+@derive(Copy)
+pub struct Pulse { te: f64, wg: f64, alpha: f64, e0: f64, eps: f64, ta: f64 }
+
+pub fn Pulse.new(tension: f64) -> Pulse {
+    let rd = clamp(tension, 0.35, 2.6)
+    let ta = most((-1.0 + 4.8 * rd) / 100.0, 0.004)
+    let rk = (22.4 + 11.8 * rd) / 100.0
+    let rg = 0.25 * rk / (0.11 * rd / (0.5 + 1.2 * rk) - ta)
+    let tp = 1.0 / (2.0 * rg)
+    let te = least(tp * (1.0 + rk), 0.97)
+    let wg = PI / tp
+    let tb = 1.0 - te
+    let eps = 1.0 / ta
+    for _ in 0..40u64 { eps = (1.0 - (-eps * tb).exp()) / ta }
+    let tail = (-eps * tb).exp()
+    let back = -((1.0 - tail) / eps - tb * tail) / (eps * ta)
+    let s = (wg * te).sin()
+    let c = (wg * te).cos()
+    let lo = -60.0
+    let hi = 120.0
+    for _ in 0..50u64 {
+        let al = (lo + hi) / 2.0
+        // Opening phase scaled so the closing instant equals -1.
+        let i = ((al * s - wg * c) + wg * (-al * te).exp()) / (al * al + wg * wg)
+        if -i / s + back > 0.0 { lo = al } else { hi = al }
+    }
+    let alpha = (lo + hi) / 2.0
+    Pulse { te, wg, alpha, e0: -1.0 / ((alpha * te).exp() * (wg * te).sin()), eps, ta }
+}
+
+pub fn Pulse.at(p: Pulse, t: f64) -> f64 {
+    if t < p.te {
+        p.e0 * (p.alpha * t).exp() * (p.wg * t).sin()
+    } else {
+        -((-p.eps * (t - p.te)).exp() - (-p.eps * (1.0 - p.te)).exp()) / (p.eps * p.ta)
+    }
+}
+
+pub struct Glottis { phase: f64, pulse: Pulse, amp: f64, stretch: f64, odd: bool, rng: Rng }
+
+pub fn Glottis.new(seed: u64) -> Glottis {
+    Glottis { phase: 0.0, pulse: Pulse.new(1.0), amp: 1.0, stretch: 1.0, odd: false, rng: Rng.new(seed) }
+}
+
+/// Returns the excitation and how open the cords are, 0..1.
+pub fn Glottis.run(mut g: Glottis, f0: f64, rd: f64, croak: f64, jitter: f64) -> (f64, f64) {
+    g.phase += f0 / SR / g.stretch
+    if g.phase >= 1.0 {
+        g.phase -= 1.0
+        g.odd = !g.odd
+        let side = if g.odd { 1.0 } else { -1.0 }
+        g.pulse = Pulse.new(rd * (1.0 - 0.3 * croak) + 10.0 * jitter * g.rng.next())
+        // Croak is period doubling: every other pulse arrives late and weak,
+        // which adds a note exactly one octave down.
+        g.stretch = 1.0 + jitter * g.rng.next() + croak * 0.08 * side
+        g.amp = 1.0 + 3.0 * jitter * g.rng.next() - (if g.odd { 0.75 * croak } else { 0.0 })
+    }
+    let p = g.phase
+    let open = if p < g.pulse.te { (PI * p / g.pulse.te).sin() } else { 0.0 }
+    (g.amp * g.pulse.at(p), open)
+}

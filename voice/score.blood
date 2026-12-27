@@ -1,0 +1,231 @@
+namespace vavrik
+
+/// Something in a file he cannot read, and why.
+@derive(Eq, Show)
+pub struct Unreadable { why: str }
+
+pub struct Sound { name: str, phone: Phone }
+
+pub struct Note {
+    /// Seconds. The vowel lands exactly on `at`.
+    at: f64,
+    len: f64,
+    midi: f64,
+    onset: Vec<Sound>,
+    /// None continues the previous vowel on a new pitch.
+    vowel: Option<Sound>,
+    coda: Vec<Sound>,
+    loud: f64 = 0.7,
+    croak: f64 = 0.0,
+    /// From -1, mumbled, to 1, strained.
+    push: f64 = 0.0,
+    /// His voice breaks at the start of the note.
+    crack: f64 = 0.0
+}
+
+/// Root is a pitch class, 0 is C.
+@derive(Copy)
+pub struct Chord { at: f64, root: u64, minor: bool }
+
+/// Air he takes in, or lets out as a sigh.
+@derive(Copy)
+pub struct Breath { at: f64, len: f64, loud: f64, out: bool }
+
+@derive(Copy, Eq)
+pub enum Fuss { Bump, Crackle, Squeal }
+
+/// Something happening to the headset. Only heard through one.
+@derive(Copy)
+pub struct Knock { at: f64, len: f64, kind: Fuss }
+
+@derive(Copy)
+pub struct Point { t: f64, v: f64 }
+
+pub struct Song {
+    notes: Vec<Note>,
+    chords: Vec<Chord>,
+    /// Seconds per beat, and where the first beat falls.
+    beat: f64,
+    start: f64,
+    end: f64,
+    /// Measured pitch to follow. Empty means he phrases it himself.
+    curve: Vec<Point>,
+    /// Where the second half of a beat falls: 0.5 is straight.
+    swing: f64,
+    knocks: Vec<Knock>,
+    breaths: Vec<Breath>,
+    /// Lyric words whose pronunciation was a guess.
+    guessed: Vec<str>
+}
+
+/// Lines of `seconds midi`.
+priv fn read_curve(text: str) -> Vec<Point> fails { Unreadable } {
+    let out: Vec<Point> = []
+    for l in text.lines() {
+        let w = std.text.split_whitespace(l)
+        if w.is_empty() { continue }
+        if w.len() != 2 { fail Unreadable { why: "the pitch curve must have two numbers per line" } }
+        out.push(Point { t: decimal(w[0])?, v: decimal(w[1])? })
+    }
+    out
+}
+
+priv fn decimal(s: str) -> f64 fails { Unreadable } {
+    std.num.parse_f64(s) catch { _ => fail Unreadable { why: "`$s` is not a number" } }
+}
+
+/// A number, or a fraction such as 1/3.
+priv fn number(s: str) -> f64 fails { Unreadable } {
+    let p = std.text.split(s, "/")
+    if p.len() == 2 { decimal(p[0])? / decimal(p[1])? } else { decimal(s)? }
+}
+
+/// Scientific pitch such as C#4, as a MIDI number.
+priv fn pitch(s: str) -> f64 fails { Unreadable } {
+    if s.len() < 2 { fail Unreadable { why: "unknown pitch `$s`" } }
+    let step: i64 = match s.byte(0) {
+        67 => 0, 68 => 2, 69 => 4, 70 => 5, 71 => 7, 65 => 9, 66 => 11
+        _ => fail Unreadable { why: "unknown pitch `$s`" }
+    }
+    let shift: i64 = match s.byte(1) { 35 => 1, 98 => -1, _ => 0 }
+    let from: u64 = if shift == 0 { 1 } else { 2 }
+    let octave = std.num.parse_i64(s[from..s.len()]) catch { _ => fail Unreadable { why: "unknown pitch `$s`" } }
+    (step + shift + 12 * (octave + 1)).to_f64()
+}
+
+/// Lines are `pitch beats sounds... [loud=x] [croak=x] [push=x] [crack=x]`, `R beats`, `chord Am`,
+/// `mic bump|crackle|squeal`, `breath seconds loudness`, `sigh seconds loudness`, or `tempo x` before the first note.
+priv fn parse_score(source: str) -> Song fails { Unreadable } {
+    let start = 0.35
+    let song = Song {
+        notes: [], chords: [], beat: 0.6, start, end: start, curve: [], swing: 0.61, knocks: [], breaths: [], guessed: []
+    }
+    let key = 0.0
+    let words: Vec<Vec<str>> = []
+    let sung: u64 = 0
+    let nth: u64 = 0
+    for raw in source.lines() {
+        nth += 1
+        let line = std.text.split(raw, "%")[0].trim().clone()
+        if line.is_empty() { continue }
+        let w = std.text.split_whitespace(line)
+        try { read_line(mut song, mut key, mut words, mut sung, w)? } catch {
+            Unreadable { why } => fail Unreadable { why: "line $nth: $why in \"$line\"" }
+        }
+    }
+    if sung < words.len() { fail Unreadable { why: "${words.len() - sung} syllables of the last lyrics have no note" } }
+    if song.notes.is_empty() { fail Unreadable { why: "the score has no notes" } }
+    song
+}
+
+priv fn read_line(mut song: Song, mut key: f64, mut words: Vec<Vec<str>>, mut sung: u64, w: Vec<str>) fails { Unreadable } {
+    let at = song.end
+    let head: view str = w[0]
+    if head == "lyrics" {
+        if sung < words.len() { fail Unreadable { why: "${words.len() - sung} syllables of the last lyrics have no note" } }
+        let text = ""
+        for i in 2..std.num.max(w.len(), 2) {
+            text.push(w[i])
+            text.push(" ")
+        }
+        let r = read_text(if w.len() > 1 { w[1].clone() } else { "" }, text)?
+        words = r.syllables.clone()
+        sung = 0
+        for g in r.guessed { song.guessed.push(g.clone()) }
+        return
+    }
+    if w.len() < 2 { fail Unreadable { why: "expected something after `$head`" } }
+    if head == "key" {
+        key = decimal(w[1])?
+        return
+    }
+    if head == "chord" {
+        let minor = w[1].ends_with("m")
+        let root = pitch("${w[1][0..(if minor { w[1].len() - 1 } else { w[1].len() })]}4")?
+        song.chords.push(Chord { at, root: std.f64.rem_euclid(root + key, 12.0).to_u64(), minor })
+        return
+    }
+    if head == "breath" || head == "sigh" {
+        if w.len() != 3 { fail Unreadable { why: "expected seconds and loudness" } }
+        song.breaths.push(Breath { at, len: number(w[1])?, loud: number(w[2])?, out: head == "sigh" })
+        return
+    }
+    if head == "mic" {
+        song.knocks.push(match w[1] {
+            "bump" => Knock { at, len: 0.2, kind: .Bump }
+            "crackle" => Knock { at, len: 0.12, kind: .Crackle }
+            "squeal" => Knock { at, len: 0.40, kind: .Squeal }
+            _ => fail Unreadable { why: "expected bump, crackle or squeal" }
+        })
+        return
+    }
+    let value = number(w[1])?
+    if value <= 0.0 { fail Unreadable { why: "expected a positive number" } }
+    if head == "tempo" {
+        if at > song.start { fail Unreadable { why: "tempo must come before the first note" } }
+        song.beat = 60.0 / value
+        return
+    }
+    if head == "swing" {
+        song.swing = value
+        return
+    }
+    let len = value * song.beat
+    song.end = at + len
+    if head == "R" { return }
+    let n = Note { at, len, midi: key + pitch(head)?, onset: [], vowel: .None, coda: [] }
+    let held = false
+    let own = false
+    let given: Vec<str> = []
+    for i in 2..w.len() {
+        if !w[i].contains("=") { own = true }
+        given.push(w[i].clone())
+    }
+    // A note with no sounds of its own takes the next syllable of the lyrics.
+    if !own {
+        if sung >= words.len() { fail Unreadable { why: "no lyrics left for this note" } }
+        for x in words[sung] { given.push(x.clone()) }
+        sung += 1
+    }
+    for g in given {
+        if g.contains("=") {
+            let p = std.text.split(g, "=")
+            let v = number(p[1])?
+            match p[0] {
+                "loud" => n.loud = v
+                "croak" => n.croak = v
+                "push" => n.push = v
+                "crack" => n.crack = v
+                _ => fail Unreadable { why: "unknown setting `${p[0]}`" }
+            }
+            continue
+        }
+        if g == "-" {
+            held = true
+            continue
+        }
+        let whispered = g.ends_with("*")
+        let t = if whispered { g[0..g.len() - 1].clone() } else { g.clone() }
+        let names: Vec<str> = [t.clone()]
+        if is_kana(t) {
+            let .Some(k) = read_kana(t) else { fail Unreadable { why: "unreadable kana `$t`" } }
+            names = k
+        }
+        if whispered && !names.contains("i_") && !names.contains("u_") { fail Unreadable { why: "only i and u can be whispered" } }
+        for name in names {
+            let s = if whispered && name == "i_" { "i*" } else if whispered && name == "u_" { "u*" } else { name.clone() }
+            let .Some(phone) = find_sound(s) else { fail Unreadable { why: "unknown sound `$s`" } }
+            let after = n.vowel.is_some() || held
+            if phone.kind == Kind.Vowel {
+                if after { fail Unreadable { why: "two vowels on one note" } }
+                n.vowel = .Some(Sound { name: s, phone })
+            } else if after { n.coda.push(Sound { name: s, phone }) } else { n.onset.push(Sound { name: s, phone }) }
+        }
+    }
+    if n.vowel.is_none() {
+        let k = song.notes.len()
+        let joined = held && k > 0 && song.notes[k - 1].coda.is_empty() && (song.notes[k - 1].at + song.notes[k - 1].len - at).abs() < 0.000001
+        if !joined { fail Unreadable { why: "a note needs a vowel, or - after a joined note" } }
+    }
+    song.notes.push(move n)
+}

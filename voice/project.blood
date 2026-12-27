@@ -1,0 +1,188 @@
+namespace vavrik
+
+// A song folder: one or more Vavriks, an instrumental, and how they are mixed.
+
+pub struct Track {
+    name: str, voice: str,
+    /// -1 is left, 1 is right.
+    pan: f64,
+    gain: f64,
+    /// Seconds after the lead that its score begins.
+    late: f64
+}
+
+/// What `mix.txt` says.
+pub struct Mix {
+    /// Empty when he sings alone.
+    backing: str = "",
+    backing_gain: f64 = 1.0,
+    tracks: Vec<Track>,
+    /// Where second 0 of the scores falls in the instrumental.
+    offset: f64 = 0.0,
+    /// Loudness of every voice over time: seconds in the instrumental, multiplier.
+    ride: Vec<Point>,
+    length: Option<f64> = .None,
+    /// These override the voice: easy on the ears, words first, good microphone (0 to 1), and the
+    /// length of his throat in centimetres. About 14 is a woman's, 17 a man's.
+    gentle: Option<f64> = .None,
+    clear: Option<f64> = .None,
+    studio: Option<f64> = .None,
+    round: Option<f64> = .None,
+    life: Option<f64> = .None,
+    flesh: Option<f64> = .None,
+    flow: Option<f64> = .None,
+    throat: Option<f64> = .None
+}
+
+priv fn from_db(x: f64) -> f64 { std.f64.pow(10.0, x / 20.0) }
+
+priv fn parse_mix(text: str) -> Mix fails { Unreadable } {
+    let m = Mix { tracks: [], ride: [] }
+    let nth: u64 = 0
+    for raw in text.lines() {
+        nth += 1
+        let w = std.text.split_whitespace(std.text.split(raw, "%")[0])
+        if w.is_empty() { continue }
+        try { read_mix_line(mut m, w)? } catch { Unreadable { why } => fail Unreadable { why: "mix.txt line $nth: $why" } }
+    }
+    if m.tracks.is_empty() { fail Unreadable { why: "mix.txt has no track" } }
+    m.ride.sort_by { (a: Point, b: Point) -> Ordering => if a.t < b.t { Ordering.Less } else if a.t > b.t { Ordering.Greater } else { Ordering.Equal } }
+    m
+}
+
+priv fn read_mix_line(mut m: Mix, w: Vec<str>) fails { Unreadable } {
+    if w[0] == "track" && (w.len() == 5 || w.len() == 6) {
+        m.tracks.push(Track {
+            name: w[1].clone(), voice: std.text.lower(w[2]), pan: decimal(w[3])?, gain: from_db(decimal(w[4])?),
+            late: if w.len() > 5 { decimal(w[5])? } else { 0.0 }
+        })
+        return
+    }
+    if w[0] == "backing" && w.len() == 3 {
+        m.backing = w[1].clone()
+        m.backing_gain = from_db(decimal(w[2])?)
+        return
+    }
+    if w[0] == "level" && w.len() == 3 {
+        m.ride.push(Point { t: decimal(w[1])?, v: decimal(w[2])? })
+        return
+    }
+    if w.len() != 2 { fail Unreadable { why: "cannot read `${w[0]}`" } }
+    let x = decimal(w[1])?
+    match w[0] {
+        "offset" => m.offset = x
+        "length" => m.length = .Some(x)
+        "gentle" => m.gentle = .Some(clamp(x, 0.0, 1.0))
+        "clear" => m.clear = .Some(clamp(x, 0.0, 1.0))
+        "studio" => m.studio = .Some(clamp(x, 0.0, 1.0))
+        "life" => m.life = .Some(clamp(x, 0.0, 1.0))
+        "flesh" => m.flesh = .Some(clamp(x, 0.0, 1.0))
+        "flow" => m.flow = .Some(clamp(x, 0.0, 1.0))
+        "round" => m.round = .Some(clamp(x, 0.0, 1.0))
+        "throat" => m.throat = .Some(clamp(x, 12.0, 20.0))
+        _ => fail Unreadable { why: "cannot read `${w[0]}`" }
+    }
+}
+
+priv fn ride_at(r: Vec<Point>, t: f64) -> f64 {
+    if r.is_empty() { return 1.0 }
+    let k: u64 = 0
+    let hi = r.len()
+    while k < hi {
+        let mid = (k + hi) / 2
+        if r[mid].t <= t { k = mid + 1 } else { hi = mid }
+    }
+    if k == 0 { return r[0].v }
+    if k == r.len() { return r[k - 1].v }
+    let a = r[k - 1]
+    let b = r[k]
+    (a.v.ln() + (b.v / a.v).ln() * (t - a.t) / (b.t - a.t)).exp()
+}
+
+priv fn voice_of(t: Track, m: Mix) -> Voice fails { Unreadable } {
+    let .Some(v) = find_voice(t.voice) else { fail Unreadable { why: "unknown voice `${t.voice}`" } }
+    v.gentle = m.gentle ?? v.gentle
+    v.clear = m.clear ?? v.clear
+    v.studio = m.studio ?? v.studio
+    v.round = m.round ?? v.round
+    v.life = m.life ?? v.life
+    v.flesh = m.flesh ?? v.flesh
+    v.flow = m.flow ?? v.flow
+    if m.throat is .Some(cm) { v.scale = 17.5 / cm }
+    v
+}
+
+priv fn write_marks(marks: Vec<Mark>) -> str {
+    let s = ""
+    for m in marks { s.push("${fixed(m.t0, 4)}\t${fixed(m.t1, 4)}\t${m.name}\n") }
+    s
+}
+
+/// A number with so many decimals.
+priv fn fixed(x: f64, places: u64) -> str { std.text.fmt_f64_fixed_ties_even(x, places) }
+
+/// Mixes the takes with the instrumental. Returns the voices alone, then the whole song.
+priv fn mix_down(m: Mix, takes: Vec<Take>, back: Vec<Pair>) -> (Vec<Pair>, Vec<Pair>) {
+    let end = back.len()
+    let starts: Vec<i64> = []
+    for k in 0..takes.len() {
+        let from = ((m.offset + m.tracks[k].late) * 48000.0).round().to_i64()
+        starts.push(from)
+        end = std.num.max(end, std.num.max(takes[k].sound.len().to_i64() + from, 0).to_u64())
+    }
+    if m.length is .Some(l) { end = std.num.min(end, (l * 48000.0).to_u64()) }
+    let voice: Vec<Pair> = Vec.filled(end, Pair {})
+    for k in 0..takes.len() {
+        let g = m.tracks[k].gain
+        let left = g * clamp(1.0 - m.tracks[k].pan, 0.0, 1.0)
+        let right = g * clamp(1.0 + m.tracks[k].pan, 0.0, 1.0)
+        for i in 0..takes[k].sound.len() {
+            let at = i.to_i64() + starts[k]
+            if at < 0 || at >= end.to_i64() { continue }
+            let s = takes[k].sound[i]
+            voice[at.to_u64()].l += s.l * left
+            voice[at.to_u64()].r += s.r * right
+        }
+    }
+    let sum = Vec.with_capacity<Pair>(end)
+    for i in 0..end {
+        let r = ride_at(m.ride, i.to_f64() / 48000.0)
+        voice[i] = Pair { l: voice[i].l * r, r: voice[i].r * r }
+        let b = if i < back.len() { back[i] } else { Pair {} }
+        sum.push(Pair { l: voice[i].l + b.l * m.backing_gain, r: voice[i].r + b.r * m.backing_gain })
+    }
+    let gain = 0.17 / most(loudness(sum), 0.000000001)
+    finish(mut voice, gain)
+    finish(mut sum, gain)
+    (voice, sum)
+}
+
+priv fn finish(mut x: Vec<Pair>, gain: f64) {
+    let end = x.len()
+    for i in 0..end {
+        let out = least((end - i).to_f64() / 38400.0, 1.0)
+        x[i] = Pair { l: soften(x[i].l * gain, 0.89) * (out * out), r: soften(x[i].r * gain, 0.89) * (out * out) }
+    }
+}
+
+/// Reads one track's score, and its measured pitch if there is one.
+priv fn load_song(dir: str, name: str) -> Song needs { std.sys.Fs } fails { Unreadable, std.sys.IoError, std.Malformed } {
+    let song = parse_score(std.sys.Fs.read_text("$dir/$name.txt")?)?
+    if std.sys.Fs.exists("$dir/$name.curve")? { song.curve = read_curve(std.sys.Fs.read_text("$dir/$name.curve")?)? }
+    song
+}
+
+/// Sings every track and writes `voice.wav`, `mix.wav` and a `.tsv` of sounds per track.
+priv fn render(dir: str) needs { std.sys.Fs } fails { Unreadable, std.sys.IoError, std.Malformed } {
+    let m = parse_mix(std.sys.Fs.read_text("$dir/mix.txt")?)?
+    let back: Vec<Pair> = if m.backing.is_empty() { [] } else { wav_read(std.sys.Fs.read("$dir/${m.backing}")?)? }
+    let takes: Vec<Take> = []
+    for t in m.tracks {
+        let take = sing(load_song(dir, t.name)?, voice_of(t, m)?)
+        std.sys.write_text("$dir/${t.name}.tsv", write_marks(take.marks))?
+        takes.push(take)
+    }
+    let (voice, sum) = mix_down(m, takes, back)
+    std.sys.Fs.write("$dir/voice.wav", wav_bytes(voice))?
+    std.sys.Fs.write("$dir/mix.wav", wav_bytes(sum))?
+}

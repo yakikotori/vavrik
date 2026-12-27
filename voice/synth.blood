@@ -1,0 +1,477 @@
+namespace vavrik
+
+/// Fixed resonances above the ones the tongue controls.
+priv const UPPER: [f64; 8] = [3450.0, 4350.0, 5400.0, 6450.0, 7500.0, 8600.0, 9700.0, 10800.0]
+priv const UPPER_WIDE: [f64; 8] = [190.0, 260.0, 380.0, 500.0, 650.0, 800.0, 950.0, 1100.0]
+priv const WHISTLE: f64 = 26.0
+/// What a covered high note loses above about 1.3 kHz and gains on the note itself, in decibels.
+priv const EDGE: f64 = 4.0
+priv const BODY: f64 = 2.0
+/// The nasal squeeze around 1.5 kHz, in decibels.
+priv const SQUEEZE: f64 = 3.0
+priv const UNDER: f64 = 0.0816
+/// Control frames between two fitted mouth shapes.
+priv const HOP: u64 = 4
+
+priv fn wanted(fr: Frame, scale: f64) -> [f64; 4] { [fr.f[0], fr.f[1], fr.f[2], UPPER[0] * scale] }
+
+/// The width of the whole mouth at every control frame, all in one row.
+priv fn shapes(plan: Plan, voice: Voice) -> Vec<f64> {
+    let shaper = Shaper.new(voice.scale, voice.flesh)
+    let n = shaper.n
+    let count = plan.frames.len()
+    for _ in 0..10u64 { let _ = shaper.fit(wanted(plan.frames[0], voice.scale)) }
+    let keys: Vec<Vec<f64>> = []
+    let i: u64 = 0
+    while i < count {
+        keys.push(shaper.fit(wanted(plan.frames[i], voice.scale)))
+        i += HOP
+    }
+    let out = Vec.with_capacity<f64>(count * n)
+    let s: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0..count {
+        let k = i / HOP
+        let next = std.num.min(k + 1, keys.len() - 1)
+        let u = (i % HOP).to_f64() / HOP.to_f64()
+        for j in 0..n { s[j] = lerp(keys[k][j], keys[next][j], u) }
+        for k in 0..3u64 {
+            let grip = plan.frames[i].grip[k]
+            if grip[2] > 0.0 { pinch(mut s, grip[0], grip[1], grip[2]) }
+        }
+        for j in 0..n { out.push(s[j]) }
+    }
+    out
+}
+
+/// Mono, dry, at 48 kHz.
+priv fn sing_plan(plan: Plan, voice: Voice) -> Vec<f64> {
+    let count = plan.frames.len()
+    let n = (count.to_f64() / CR * SR).to_u64()
+    let out = Vec.with_capacity<f64>(n)
+    let open = Vec.with_capacity<f64>(n)
+    let cords = Glottis.new(voice.seed)
+    let rng = Rng.new(voice.seed + 5)
+    let tongue: [Pole; 3] = [Pole {}; 3]
+    let upper: [Pole; 8] = [Pole {}; 8]
+    for k in 0..8u64 { upper[k].set(UPPER[k] * voice.scale, UPPER_WIDE[k]) }
+    let gentle = voice.gentle
+    let air = voice.air * lerp(1.0, 0.3, gentle)
+    let breath = 0.16 * lerp(1.0, lerp(0.6, 1.4, voice.clear), gentle)
+    let bright = lerp(voice.bright, least(voice.bright, 0.4), gentle)
+    let croak = lerp(1.0, 0.6, gentle)
+    let jitter = voice.jitter * lerp(1.0, 0.3, gentle)
+    let warm_a = Biquad.low(WARM, SR)
+    let warm_b = warm_a
+    let nose_pole = Pole {}
+    let nose_zero = Zero {}
+    let shine = Biquad.high(3000.0, SR)
+    let lips = Biquad.low(520.0, SR)
+    let bag = Biquad {}
+    let chest = Biquad {}
+    let flute_a = Biquad {}
+    let flute_b = Biquad {}
+    let fr = plan.frames[0]
+    let mouth: Vec<f64> = if voice.tract { shapes(plan, voice) } else { [] }
+    let tract = Tract.new(voice.scale, voice.flesh)
+    let size = tract.n
+    tract.ease = 0.9 * voice.clear
+    // Soft walls soak up the top of the sound.
+    let st = voice.studio
+    let wall_a = Biquad.peak(3900.0, 0.8, lerp(lerp(-4.5, -3.0, st), -1.0, voice.flesh), SR)
+    let wall_b = Biquad.low(lerp(6800.0, 15000.0, st), SR)
+    let wall_c = Biquad.peak(6000.0, 1.2, lerp(-4.0, -1.0, st), SR)
+    // Above the vowels a real voice is mostly breath, puffed out in time with the cords.
+    let mist_a = Biquad.high(5200.0, SR)
+    let mist_b = Biquad.low(15000.0, SR)
+    let fog = Rng.new(voice.seed + 21)
+    let voiced_power = 0.0
+    let body = Biquad {}
+    let nasal_cut = Biquad {}
+    let under = 0.0
+    let edge = 0.0
+    let full = 0.0
+    for i in 0..n {
+        if i % 16 == 0 {
+            let x = i.to_f64() / SR * CR
+            let k = std.num.min(x.to_u64(), count - 2)
+            let u = x - k.to_f64()
+            fr = between(plan.frames[k], plan.frames[k + 1], u)
+            // High notes have few harmonics, and a narrow resonance whistles on each one it crosses.
+            let wide = 1.0 + 0.9 * clamp((fr.hz - 260.0) / 260.0, 0.0, 1.0)
+            for j in 0..3u64 { tongue[j].set(fr.f[j], fr.bw[j] * wide * (1.0 + 0.8 * fr.breath + 0.25 * fr.nasal)) }
+            if voice.tract {
+                let wider = wide * (1.0 + 0.8 * st * clamp((fr.hz - 330.0) / 200.0, 0.0, 1.0))
+                tract.set(mouth[k * size..(k + 1) * size], mouth[(k + 1) * size..(k + 2) * size], u, 45.0 * wider * (1.0 + 0.8 * fr.breath))
+                tract.open = 0.9 * most((fr.nasal - 0.2) / 0.8, 0.0)
+            }
+            let base = 285.0 * voice.scale
+            nose_pole.set(base, 110.0)
+            nose_zero.set(base + 190.0 * fr.nasal, 110.0)
+            // Tuned to the second harmonic, so the boom is always in key.
+            let round = voice.round * covering(fr.hz)
+            edge = from_db(-EDGE * round)
+            full = (from_db(BODY) - 1.0) * round
+            nasal_cut.retune(Biquad.peak(1500.0, 1.0, -SQUEEZE * round, SR))
+            body.retune(Biquad.band(fr.hz, 90.0, SR))
+            bag.retune(Biquad.band(2.0 * fr.hz, 70.0, SR))
+            chest.retune(Biquad.band(0.5 * fr.hz, 40.0, SR))
+            let whistling = Biquad.band(most(fr.partial * fr.hz, 200.0), 45.0, SR)
+            flute_a.retune(whistling)
+            flute_b.retune(whistling)
+        }
+        let (e, o) = cords.run(fr.hz, fr.rd, fr.croak * croak, jitter)
+        open.push(o)
+        let hiss = rng.next() * 2.2
+        let blown = lerp(hiss, warm_b.run(warm_a.run(hiss)), voice.flesh)
+        let src = e * fr.voice + hiss * air * fr.voice * (0.25 + 1.2 * o * o) + blown * breath * fr.breath
+        let y = 0.0
+        tract.leak = o * least(2.0 * fr.voice, 1.0)
+        if voice.tract { y = wall_c.run(wall_b.run(wall_a.run(tract.run(src)))) } else {
+            y = nose_zero.run(nose_pole.run(src))
+            for j in 0..3u64 { y = tongue[j].run(y) }
+            for j in 0..8u64 { y = upper[j].run(y) }
+        }
+        y += bright * shine.run(y)
+        let dull = lips.run(y)
+        if voice.round > 0.0 {
+            under += (y - under) * UNDER
+            y = nasal_cut.run(under + (y - under) * edge + full * body.run(y))
+        }
+        if !voice.tract { y = lerp(y, dull, fr.shut) }
+        // Taken straight from the cords, so vowels do not change its loudness.
+        let high = flute_b.run(flute_a.run(src))
+        if st > 0.0 {
+            voiced_power += (y * y - voiced_power) * 0.0005
+            let puff = mist_b.run(mist_a.run(fog.next()))
+            y += 0.03 * st * puff * voiced_power.sqrt() * (0.35 + 1.3 * o)
+        }
+        out.push(y + 0.9 * fr.sac * bag.run(y) + 5.0 * fr.croak * chest.run(y) + WHISTLE * fr.whistle * high)
+    }
+
+    // Consonant noise is levelled against the loudness of the sung vowels.
+    let sum = 0.0
+    let voiced_count: u64 = 0
+    for i in 0..n {
+        if plan.frames[std.num.min((i.to_f64() / SR * CR).to_u64(), count - 1)].voice > 0.5 {
+            sum += out[i] * out[i]
+            voiced_count += 1
+        }
+    }
+    let level = most((sum / std.num.max(voiced_count, 1).to_f64()).sqrt(), 0.000000001)
+    for h in plan.hisses {
+        if voice.flesh > 0.0 && voice.tract && h.place > 0.0 { mouth_hiss(mut out, open, h, level, voice, mouth, count, mut rng) } else { add_hiss(mut out, open, h, level, voice.scale, mut rng) }
+    }
+    let x = halve(out)
+    polish(mut x, level, voice)
+    if voice.wire > 0.0 { crush(mut x, plan, voice.wire) }
+    if voice.mic > 0.0 { headset(mut x, plan, voice) }
+    if voice.gentle > 0.0 { spare(mut x, 12.0 * voice.gentle) }
+    x
+}
+
+/// An `h` is air blown past open cords: a warm sound with hardly anything above 8 kHz.
+priv const WARM: f64 = 4200.0
+/// Where a hiss made in the mouth fades out. Above this it only stings.
+priv const SOFT_TOP: f64 = 9500.0
+
+/// The same hiss, made where the tongue or the lips leave a gap. The space in front of the gap gives it its colour.
+priv fn mouth_hiss(mut out: Vec<f64>, open: Vec<f64>, h: Hiss, level: f64, voice: Voice, mouth: Vec<f64>, count: u64, mut rng: Rng) {
+    let tract = Tract.new(voice.scale, voice.flesh)
+    let size = tract.n
+    tract.gust_at = std.num.min((h.place * (size - 1).to_f64()).round().to_u64() + 1, size - 1)
+    let len = (h.len * SR).to_u64()
+    let after: u64 = 600
+    let at = (h.at * SR).to_i64()
+    let x = Vec.with_capacity<f64>(len + after)
+    let force = 0.0
+    let sum = 0.0
+    let dull = 0.0
+    // The groove of the tongue decides roughly where the air hisses; the mouth in front of it does the rest.
+    let band: [Biquad; 3] = [Biquad {}; 3]
+    let floor_cut: [Biquad; 3] = [Biquad {}; 3]
+    for k in 0..h.bands.n {
+        band[k] = Biquad.band(h.bands.at[k] * voice.scale.sqrt(), 1.15 * h.bands.wide[k], SR)
+        floor_cut[k] = Biquad.high(h.bands.at[k] * 0.6, SR)
+    }
+    let soft_a = Biquad.low(SOFT_TOP, SR)
+    let soft_b = soft_a
+    for j in 0..len + after {
+        let i = std.num.max(at + j.to_i64(), 0).to_u64()
+        if j % 16 == 0 {
+            let u = i.to_f64() / SR * CR
+            let k = std.num.min(u.to_u64(), count - 2)
+            tract.set(mouth[k * size..(k + 1) * size], mouth[(k + 1) * size..(k + 2) * size], least(u - k.to_f64(), 1.0), 60.0)
+        }
+        let t = j.to_f64() / SR
+        let env = if j < len { least(t / h.attack, 1.0) * clamp((h.len - t) / h.release, 0.0, 1.0) } else { 0.0 }
+        env *= env
+        let flutter = if h.voiced && i < open.len() { 0.45 + 0.9 * open[i] } else { 1.0 }
+        let w = rng.next()
+        let rush = 0.0
+        for k in 0..h.bands.n { rush += h.bands.strong[k] * floor_cut[k].run(band[k].run(w)) }
+        dull += (rush - dull) * 0.4
+        tract.gust = dull * env * flutter
+        force += env * env
+        let y = soft_b.run(soft_a.run(tract.run(0.0)))
+        sum += y * y
+        x.push(y)
+    }
+    let g = level * h.level * (force / most(sum, 0.000000000001)).sqrt()
+    for j in 0..x.len() {
+        let i = at + j.to_i64()
+        if i >= 0 && i < out.len().to_i64() { out[i.to_u64()] += g * x[j] }
+    }
+}
+
+priv fn add_hiss(mut out: Vec<f64>, open: Vec<f64>, h: Hiss, level: f64, scale: f64, mut rng: Rng) {
+    let len = (h.len * SR).to_u64()
+    let warm: u64 = 400
+    let band: [Biquad; 3] = [Biquad {}; 3]
+    let floor_cut: [Biquad; 3] = [Biquad {}; 3]
+    for k in 0..h.bands.n {
+        band[k] = Biquad.band(h.bands.at[k] * scale.sqrt(), h.bands.wide[k], SR)
+        floor_cut[k] = Biquad.high(h.bands.at[k] * 0.35, SR)
+    }
+    let x = Vec.with_capacity<f64>(len)
+    for j in 0..len + warm {
+        let w = rng.next()
+        let y = 0.0
+        for k in 0..h.bands.n { y += h.bands.strong[k] * floor_cut[k].run(band[k].run(w)) }
+        if j >= warm { x.push(y) }
+    }
+    let g = level * h.level / most(rms(x), 0.000000001)
+    let at = (h.at * SR).to_i64()
+    for j in 0..len {
+        let i = at + j.to_i64()
+        if i < 0 || i >= out.len().to_i64() { continue }
+        let k = i.to_u64()
+        let t = j.to_f64() / SR
+        let env = least(t / h.attack, 1.0) * clamp((h.len - t) / h.release, 0.0, 1.0)
+        let flutter = if h.voiced { 0.45 + 0.9 * open[k] } else { 1.0 }
+        out[k] += x[j] * g * env * env * flutter
+    }
+}
+
+/// Rumble filter, presence and a gentle levelling compressor.
+priv fn polish(mut x: Vec<f64>, level: f64, v: Voice) {
+    let sr = 48000.0
+    let hp = Biquad.high(38.0, sr)
+    // Balance measured against a finished pop vocal.
+    let a = Biquad.peak(520.0, 0.9, lerp(lerp(-4.5, -1.0, v.gentle), 0.0, v.studio), sr)
+    let b = Biquad.peak(1550.0, 0.8, lerp(lerp(5.5, 4.5, v.gentle), 2.5, v.studio), sr)
+    let c = Biquad.peak(4300.0, 0.7, lerp(2.5, -1.5, v.gentle), sr)
+    let d = Biquad.peak(9500.0, 0.6, lerp(8.0, 5.0, v.gentle), sr)
+    let let_go = lerp(0.00022, 0.0006, v.clear)
+    let env = 0.0
+    for i in 0..x.len() {
+        let y = d.run(c.run(b.run(a.run(hp.run(x[i] / level)))))
+        let p = y * y
+        env += (p - env) * (if p > env { 0.0012 } else { let_go })
+        x[i] = y * std.f64.pow(most(env.sqrt() / 0.6, 1.0), -0.35) * 0.2
+    }
+}
+
+/// The microphone of a cheap headset: a thin honking capsule, a gain control that
+/// pumps, a preamp that overloads, and a gate that lets hiss in while he sings.
+priv fn headset(mut x: Vec<f64>, plan: Plan, v: Voice) {
+    let cheap = v.mic
+    let sr = 48000.0
+    let n = x.len()
+    let puff: Vec<f64> = Vec.filled(n, 0.0)
+    for h in plan.hisses {
+        if h.attack > 0.001 || h.voiced { continue }
+        // Breath from a stop consonant hits the capsule as a dull thump.
+        let at = (h.at * sr).to_u64()
+        for j in 0..2400u64 {
+            if at + j >= n { break }
+            let t = j.to_f64() / sr
+            puff[at + j] += 0.16 * cheap * h.thump * (2.0 * PI * 95.0 * t).sin() * (-t / 0.012).exp()
+        }
+    }
+    for k in plan.knocks { knock(mut x, k, cheap, v.seed, v.gentle) }
+    let thin = Biquad.high(lerp(lerp(140.0, lerp(330.0, 220.0, v.gentle), cheap), 85.0, v.studio), sr)
+    let thin2 = thin
+    let honk = Biquad.peak(1450.0, 0.9, lerp(4.5, 1.5, v.studio) * cheap, sr)
+    let honk2 = Biquad.peak(2900.0, 1.4, lerp(lerp(3.5, -2.0, v.gentle), 0.0, v.studio) * cheap, sr)
+    let dull = Biquad.low(lerp(lerp(9500.0, lerp(4800.0, 6500.0, v.clear), cheap), 19000.0, v.studio), sr)
+    let dull2 = dull
+    let split = Biquad.high(3000.0, sr)
+    let split2 = split
+    let rng = Rng.new(v.seed + 9)
+    let env = 0.0
+    let gate: f64 = 0.0
+    let drive = lerp(0.45, 2.0, cheap)
+    let grit = lerp(3.0, 1.1, v.gentle)
+    let edge = lerp(0.5, 0.1, v.gentle)
+    let hiss = lerp(0.035, 0.01, v.gentle) * (1.0 - v.studio)
+    let up = lerp(0.004, 0.0012, v.clear)
+    let down = lerp(0.00007, 0.0006, v.clear)
+    let sill = lerp(0.12, 0.05, v.clear)
+    let squeeze = -0.3 * cheap * (1.0 - 0.6 * v.studio)
+    for i in 0..n {
+        let p = puff[i]
+        let y = honk2.run(honk.run(thin2.run(thin.run(x[i]))))
+        // With clear words, the gain control ignores puffs of air and recovers before the next sound.
+        let sung = (y + p * (1.0 - v.clear)) / 0.2
+        y = (y + p) / 0.2
+        env += (sung * sung - env) * (if sung * sung > env { up } else { down })
+        let loud = env.sqrt()
+        let open = if loud > sill { 1.0 } else { 0.0 }
+        gate += (open - gate) * (if open > gate { 0.004 } else { 0.0009 })
+        y *= std.f64.pow(most(loud, 0.25), squeeze)
+        y += hiss * cheap * rng.next()
+        // Clean until he is loud, then it breaks, one side before the other. Only the
+        // splatter above the vowels is kept, so it sounds broken but the words survive.
+        let rail = if y > 0.0 { 1.0 } else { 1.0 + 0.5 * cheap }
+        let z = drive * y / rail
+        let z3 = z * z * z
+        let bent = rail * z / std.f64.pow(1.0 + z3 * z3, 1.0 / 6.0) / drive
+        let rasp = grit * (bent - y) + edge * y
+        y += cheap * (1.0 - v.flesh) * split2.run(split.run(rasp))
+        y = dull2.run(dull.run(y))
+        x[i] = 0.2 * y * lerp(1.0, gate, cheap)
+    }
+}
+
+/// Ears hurt most easily between 2 and 5 kHz. When that band takes over the sound, as it
+/// does on `i`, `e` and `sh`, it is turned down by up to `limit` decibels until it no longer does.
+priv fn spare(mut x: Vec<f64>, limit: f64) {
+    let share_ok = -10.0
+    let sr = 48000.0
+    let ear = Biquad.high(2000.0, sr)
+    let ear2 = Biquad.low(5500.0, sr)
+    let other = Biquad.high(200.0, sr)
+    let cut = Biquad.peak(3200.0, 0.75, 0.0, sr)
+    let sharp = 0.0
+    let all_of = 0.0
+    let now = 0.0
+    for i in 0..x.len() {
+        // The measurement runs a few milliseconds ahead, so attacks are caught too.
+        let v = x[std.num.min(i + 192, x.len() - 1)]
+        let h = ear2.run(ear.run(v))
+        let a = other.run(v)
+        sharp += (h * h - sharp) * 0.004
+        all_of += (a * a - all_of) * 0.004
+        if i % 32 == 0 {
+            let share = 10.0 * ((sharp + 0.000000001) / (all_of + 0.000000001)).log10()
+            let want = clamp((share - share_ok) / -share_ok, 0.0, 1.0) * limit
+            now += (want - now) * (if want > now { 0.25 } else { 0.03 })
+            cut.retune(Biquad.peak(3200.0, 0.75, -now, sr))
+        }
+        x[i] = cut.run(x[i])
+    }
+}
+
+priv fn ring(f: f64, t: f64) -> f64 { (2.0 * PI * f * t).sin() }
+
+/// Things that happen to a headset between words.
+priv fn knock(mut x: Vec<f64>, k: Knock, cheap: f64, seed: u64, gentle: f64) {
+    let sr = 48000.0
+    let at = (k.at * sr).to_u64()
+    let rng = Rng.new(seed + at)
+    let pop = 0.0
+    for j in 0..(k.len * sr).to_u64() {
+        if at + j >= x.len() { break }
+        let t = j.to_f64() / sr
+        let rub = rng.next()
+        x[at + j] += cheap * match k.kind {
+            // A finger on the boom, then it settles.
+            .Bump => {
+                let settle = if t > 0.09 { ring(210.0, t) * (-(t - 0.09) / 0.012).exp() } else { 0.0 }
+                0.5 * (ring(170.0, t) * (-t / 0.018).exp() + 0.5 * settle) + 0.05 * rub * (-t / 0.05).exp()
+            }
+            .Crackle => {
+                if rng.next().abs() > 0.9985 { pop = 0.35 * rng.next() }
+                pop *= 0.985
+                pop * (1.0 + rub)
+            }
+            // The A two octaves above the tune's (one, when gentle), swelling until the singing takes over.
+            .Squeal => {
+                let u = t / k.len
+                lerp(0.10, 0.04, gentle) * u * u * least((k.len - t) / 0.02, 1.0) * ring(if gentle > 0.5 { 880.0 } else { 1760.0 }, t)
+            }
+        }
+    }
+}
+
+/// Coarse resampling at a multiple of the sung pitch, so the grit stays in key.
+priv fn crush(mut x: Vec<f64>, plan: Plan, amount: f64) {
+    let clock = 1.0
+    let hp = Biquad.high(320.0, 48000.0)
+    let lp = Biquad.low(6500.0, 48000.0)
+    let kept = 0.0
+    for i in 0..x.len() {
+        let f = plan.frames[std.num.min((i.to_f64() / 48000.0 * CR).to_u64(), plan.frames.len() - 1)].hz
+        clock += f * (8000.0 / f).round() / 48000.0
+        if clock >= 1.0 {
+            clock -= 1.0
+            kept = (x[i] * 40.0).round() / 40.0
+        }
+        x[i] = lerp(x[i], (lp.run(hp.run(kept)) * 4.0).tanh() * 0.3, 0.75 * amount)
+    }
+}
+
+/// Left and right, one sample each.
+@derive(Copy)
+pub struct Pair { l: f64 = 0.0, r: f64 = 0.0 }
+
+priv const ROOM: [u64; 8] = [1433, 1601, 1867, 2053, 2251, 2399, 2617, 2797]
+
+/// Small stereo room: eight delay lines feeding each other.
+priv fn room(x: Vec<f64>, wet: f64) -> Vec<Pair> {
+    let lines: Vec<Vec<f64>> = []
+    for k in 0..8u64 { lines.push(Vec.filled(ROOM[k], 0.0)) }
+    let damp: [f64; 8] = [0.0; 8]
+    let hp = Biquad.high(220.0, 48000.0)
+    let out = Vec.with_capacity<Pair>(x.len())
+    for i in 0..x.len() {
+        let input = hp.run(x[i])
+        let r: [f64; 8] = [0.0; 8]
+        let sum = 0.0
+        for k in 0..8u64 {
+            r[k] = lines[k][i % ROOM[k]]
+            sum += r[k]
+        }
+        let mean = sum / 4.0
+        for k in 0..8u64 {
+            damp[k] += (r[k] - mean - damp[k]) * 0.45
+            lines[k][i % ROOM[k]] = input + 0.80 * damp[k]
+        }
+        out.push(Pair { l: x[i] + wet * (r[0] + r[2] - r[4] + r[6]), r: x[i] + wet * (r[1] - r[3] + r[5] + r[7]) })
+    }
+    out
+}
+
+/// Turns the top of a loud sound over softly at `top`.
+priv fn soften(x: f64, top: f64) -> f64 {
+    let z = x / top
+    let q = z * z
+    top * z / std.f64.pow(1.0 + q * q, 0.25)
+}
+
+priv fn loudness(x: Vec<Pair>) -> f64 {
+    let sum = 0.0
+    for v in x { sum += v.l * v.l + v.r * v.r }
+    (sum / std.num.max(2 * x.len(), 1).to_f64()).sqrt()
+}
+
+/// Scales to a loudness; the soft ceiling only touches peaks.
+priv fn level_to(mut x: Vec<Pair>, target: f64) {
+    let g = target / most(loudness(x), 0.000000001)
+    for i in 0..x.len() { x[i] = Pair { l: soften(x[i].l * g, 0.85), r: soften(x[i].r * g, 0.85) } }
+}
+
+pub struct Take { sound: Vec<Pair>, marks: Vec<Mark> }
+
+/// Sings a whole score.
+priv fn sing(move song: Song, voice: Voice) -> Take {
+    if song.curve.is_empty() && voice.alive > 0.0 { phrase(mut song, voice) }
+    let acts = perform(mut song, voice)
+    if voice.life > 0.0 { tap_ts(mut song) }
+    let p = plan(song, acts, voice)
+    for k in song.knocks { p.knocks.push(k) }
+    for b in song.breaths { p.hisses.push(air_hiss(b)) }
+    let sound = room(sing_plan(p, voice), 0.03)
+    level_to(mut sound, 0.16)
+    Take { sound, marks: std.mem.take(mut p.marks) }
+}

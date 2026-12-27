@@ -1,0 +1,241 @@
+namespace vavrik
+
+// Sound inventory. Lowercase symbols are Russian (an apostrophe marks a soft
+// consonant), uppercase symbols are English ARPABET, and a trailing underscore
+// marks Japanese, normally written as kana. All three can be mixed freely.
+
+@derive(Copy, Eq)
+pub enum Kind { Vowel, Glide, Nasal, Trill, Fricative, Stop, Affricate }
+
+/// Noise colour: centre, width and strength of up to three bands.
+@derive(Copy)
+pub struct Bands { n: u64, at: [f64; 3], wide: [f64; 3], strong: [f64; 3] }
+
+@derive(Copy)
+pub struct Phone {
+    kind: Kind,
+    f: [f64; 3],
+    /// End position, for diphthongs.
+    to: [f64; 3],
+    bw: [f64; 3],
+    /// How far F2 leans towards the neighbouring vowel.
+    lean: f64,
+    dur: f64,
+    voice: f64,
+    noise: f64,
+    bands: Bands,
+    /// Breath after a stop release, seconds.
+    breath: f64,
+    glide: f64,
+    /// Nose opening while singing on this sound.
+    nose: f64,
+    /// Where the mouth narrows, 0 at the cords and 1 at the lips, and the gap left
+    /// there in square centimetres. A place of 0 means it does not.
+    place: f64,
+    gap: f64
+}
+
+priv const B_NONE: Bands = Bands { n: 0, at: [0.0, 0.0, 0.0], wide: [1.0, 1.0, 1.0], strong: [0.0, 0.0, 0.0] }
+priv const B_S: Bands = Bands { n: 2, at: [5600.0, 8200.0, 0.0], wide: [1500.0, 2600.0, 1.0], strong: [1.0, 0.8, 0.0] }
+priv const B_S_SOFT: Bands = Bands { n: 2, at: [4700.0, 7200.0, 0.0], wide: [1400.0, 2400.0, 1.0], strong: [0.8, 1.0, 0.0] }
+priv const B_SH: Bands = Bands { n: 2, at: [2700.0, 4600.0, 0.0], wide: [700.0, 1800.0, 1.0], strong: [1.0, 0.6, 0.0] }
+priv const B_SH_RU: Bands = Bands { n: 2, at: [2150.0, 3900.0, 0.0], wide: [550.0, 1500.0, 1.0], strong: [1.0, 0.6, 0.0] }
+priv const B_SHH: Bands = Bands { n: 2, at: [3400.0, 5400.0, 0.0], wide: [800.0, 1900.0, 1.0], strong: [1.0, 0.8, 0.0] }
+priv const B_F: Bands = Bands { n: 2, at: [1600.0, 7600.0, 0.0], wide: [2200.0, 6000.0, 1.0], strong: [0.4, 1.0, 0.0] }
+priv const B_F_SOFT: Bands = Bands { n: 2, at: [2400.0, 7600.0, 0.0], wide: [1800.0, 6000.0, 1.0], strong: [0.5, 1.0, 0.0] }
+priv const B_TH: Bands = Bands { n: 3, at: [1500.0, 3600.0, 6500.0], wide: [1600.0, 3500.0, 6000.0], strong: [1.0, 0.7, 0.3] }
+priv const B_X: Bands = Bands { n: 2, at: [1350.0, 3400.0, 0.0], wide: [500.0, 1400.0, 1.0], strong: [1.0, 0.4, 0.0] }
+priv const B_X_SOFT: Bands = Bands { n: 2, at: [2900.0, 4500.0, 0.0], wide: [800.0, 1600.0, 1.0], strong: [1.0, 0.4, 0.0] }
+priv const B_P: Bands = Bands { n: 2, at: [900.0, 3000.0, 0.0], wide: [1300.0, 3500.0, 1.0], strong: [1.0, 0.35, 0.0] }
+priv const B_P_SOFT: Bands = Bands { n: 2, at: [1900.0, 3800.0, 0.0], wide: [1500.0, 3000.0, 1.0], strong: [1.0, 0.5, 0.0] }
+priv const B_T: Bands = Bands { n: 2, at: [4300.0, 7000.0, 0.0], wide: [2200.0, 3000.0, 1.0], strong: [1.0, 0.7, 0.0] }
+priv const B_T_RU: Bands = Bands { n: 2, at: [3400.0, 6200.0, 0.0], wide: [2200.0, 3500.0, 1.0], strong: [0.8, 0.8, 0.0] }
+priv const B_T_SOFT: Bands = Bands { n: 2, at: [3700.0, 5800.0, 0.0], wide: [1100.0, 2200.0, 1.0], strong: [1.0, 0.8, 0.0] }
+priv const B_K: Bands = Bands { n: 2, at: [1750.0, 4000.0, 0.0], wide: [550.0, 1800.0, 1.0], strong: [1.0, 0.35, 0.0] }
+priv const B_K_SOFT: Bands = Bands { n: 2, at: [2900.0, 4600.0, 0.0], wide: [700.0, 1800.0, 1.0], strong: [1.0, 0.5, 0.0] }
+
+priv fn vowel(f1: f64, f2: f64, f3: f64) -> Phone {
+    Phone {
+        kind: .Vowel, f: [f1, f2, f3], to: [f1, f2, f3], bw: [70.0, 85.0, 130.0], lean: 0.0, dur: 0.12, voice: 1.0,
+        noise: 0.0, bands: B_NONE, breath: 0.0, glide: 0.05, nose: 0.0, place: 0.0, gap: 1.0
+    }
+}
+
+priv fn diph(a: [f64; 3], b: [f64; 3]) -> Phone { Phone { to: b, ..vowel(a[0], a[1], a[2]) } }
+
+priv fn son(kind: Kind, f: [f64; 3], bw: [f64; 3], lean: f64, dur: f64, voice: f64, glide: f64) -> Phone {
+    Phone { kind, f, to: f, bw, lean, dur, voice, glide, ..vowel(0.0, 0.0, 0.0) }
+}
+
+@derive(Copy)
+priv enum Place { Lip, LipSoft, Tooth, ToothSoft, Ridge, Hush, Back, BackSoft }
+
+/// Raising the tongue for a soft consonant is slower than moving the lips.
+priv fn place_glide(p: Place) -> f64 {
+    match p { .LipSoft | .ToothSoft | .BackSoft => 0.065, .Lip => 0.04, _ => 0.048 }
+}
+priv fn place_spot(p: Place) -> f64 {
+    match p {
+        .Lip | .LipSoft => 1.0, .Tooth => 0.91, .Ridge => 0.88, .ToothSoft => 0.85,
+        .Hush => 0.80, .BackSoft => 0.72, .Back => 0.62
+    }
+}
+priv fn place_locus(p: Place) -> [f64; 3] {
+    match p {
+        .Lip => [260.0, 850.0, 2250.0]
+        .LipSoft => [240.0, 2050.0, 2700.0]
+        .Tooth => [260.0, 1450.0, 2600.0]
+        .ToothSoft => [240.0, 2150.0, 2950.0]
+        .Ridge => [260.0, 1750.0, 2700.0]
+        .Hush => [270.0, 1700.0, 2400.0]
+        .Back => [270.0, 1500.0, 2150.0]
+        .BackSoft => [240.0, 2300.0, 2850.0]
+    }
+}
+priv fn place_lean(p: Place) -> f64 {
+    match p {
+        .Lip => 0.55, .LipSoft => 0.2, .Tooth => 0.35, .ToothSoft => 0.1,
+        .Ridge => 0.4, .Hush => 0.3, .Back => 0.75, .BackSoft => 0.2
+    }
+}
+
+priv fn fric(p: Place, dur: f64, voice: f64, noise: f64, bands: Bands) -> Phone {
+    Phone {
+        noise, bands, place: place_spot(p), gap: if voice > 0.0 { 0.20 } else { 0.12 },
+        ..son(.Fricative, place_locus(p), [90.0, 120.0, 180.0], place_lean(p), dur, voice, place_glide(p))
+    }
+}
+
+priv fn stop(p: Place, voice: f64, noise: f64, bands: Bands, breath: f64) -> Phone {
+    Phone {
+        noise, bands, breath, place: place_spot(p), gap: 0.002,
+        ..son(.Stop, place_locus(p), [90.0, 120.0, 180.0], place_lean(p), if voice > 0.0 { 0.065 } else { 0.08 }, voice, place_glide(p))
+    }
+}
+
+priv fn affr(p: Place, voice: f64, noise: f64, bands: Bands) -> Phone {
+    Phone { kind: .Affricate, dur: 0.13, ..fric(p, 0.13, voice, noise, bands) }
+}
+
+priv fn nasal(f: [f64; 3], lean: f64, place: f64) -> Phone {
+    Phone { place, gap: 0.002, ..son(.Nasal, f, [50.0, 140.0, 180.0], lean, 0.08, 0.80, 0.045) }
+}
+
+priv fn lateral(f: [f64; 3]) -> Phone {
+    Phone { place: 0.90, gap: 0.40, ..son(.Glide, f, [70.0, 130.0, 260.0], 0.15, 0.07, 0.55, 0.05) }
+}
+
+priv fn find_sound(name: str) -> Option<Phone> {
+    let p = match name {
+        "a" => vowel(720.0, 1230.0, 2480.0),
+        "o" => vowel(500.0, 840.0, 2450.0),
+        "u" => vowel(330.0, 690.0, 2350.0),
+        "e" => vowel(500.0, 1850.0, 2550.0),
+        "i" => vowel(290.0, 2230.0, 2950.0),
+        "y" => diph([350.0, 1480.0, 2350.0], [320.0, 1850.0, 2500.0]),
+        "@" => vowel(580.0, 1330.0, 2450.0),
+        "I" => vowel(380.0, 1980.0, 2620.0),
+        "p" => stop(.Lip, 0.0, 0.30, B_P, 0.012),
+        "b" => stop(.Lip, 0.2, 0.20, B_P, 0.0),
+        "t" => stop(.Tooth, 0.0, 0.34, B_T_RU, 0.014),
+        "d" => stop(.Tooth, 0.2, 0.22, B_T_RU, 0.0),
+        "k" => stop(.Back, 0.0, 0.42, B_K, 0.028),
+        "g" => stop(.Back, 0.2, 0.26, B_K, 0.0),
+        "p'" => stop(.LipSoft, 0.0, 0.30, B_P_SOFT, 0.018),
+        "b'" => stop(.LipSoft, 0.2, 0.20, B_P_SOFT, 0.0),
+        "t'" => stop(.ToothSoft, 0.0, 0.40, B_T_SOFT, 0.034),
+        "d'" => stop(.ToothSoft, 0.2, 0.28, B_T_SOFT, 0.014),
+        "k'" => stop(.BackSoft, 0.0, 0.42, B_K_SOFT, 0.034),
+        "g'" => stop(.BackSoft, 0.2, 0.26, B_K_SOFT, 0.008),
+        "f" => fric(.Lip, 0.10, 0.0, 0.16, B_F),
+        "v" => fric(.Lip, 0.075, 0.55, 0.032, B_F),
+        "f'" => fric(.LipSoft, 0.10, 0.0, 0.16, B_F_SOFT),
+        "v'" => fric(.LipSoft, 0.075, 0.55, 0.032, B_F_SOFT),
+        "s" => fric(.Tooth, 0.11, 0.0, 0.32, B_S),
+        "z" => fric(.Tooth, 0.085, 0.4, 0.19, B_S),
+        "s'" => fric(.ToothSoft, 0.11, 0.0, 0.32, B_S_SOFT),
+        "z'" => fric(.ToothSoft, 0.085, 0.4, 0.19, B_S_SOFT),
+        "sh" => fric(.Hush, 0.115, 0.0, 0.38, B_SH_RU),
+        "zh" => fric(.Hush, 0.09, 0.42, 0.22, B_SH_RU),
+        "shh" => fric(.ToothSoft, 0.17, 0.0, 0.38, B_SHH),
+        "h" => fric(.Back, 0.10, 0.0, 0.26, B_X),
+        "h'" => fric(.BackSoft, 0.10, 0.0, 0.26, B_X_SOFT),
+        "ts" => affr(.Tooth, 0.0, 0.34, B_S),
+        "ch" => affr(.ToothSoft, 0.0, 0.40, B_SHH),
+        "m" => nasal([300.0, 1000.0, 2200.0], 0.3, 1.00),
+        "m'" => nasal([280.0, 1950.0, 2600.0], 0.15, 1.00),
+        "n" => nasal([300.0, 1400.0, 2500.0], 0.3, 0.91),
+        "n'" => nasal([280.0, 2100.0, 2850.0], 0.1, 0.83),
+        "l" => lateral([380.0, 830.0, 2550.0]),
+        "l'" => lateral([300.0, 2050.0, 2900.0]),
+        "r" => Phone { place: 0.88, gap: 0.03, ..son(.Trill, [470.0, 1300.0, 2350.0], [90.0, 120.0, 180.0], 0.3, 0.085, 0.8, 0.03) },
+        "r'" => Phone { place: 0.88, gap: 0.03, ..son(.Trill, [370.0, 1950.0, 2650.0], [90.0, 120.0, 180.0], 0.2, 0.06, 0.8, 0.035) },
+        "j" => son(.Glide, [270.0, 2250.0, 3000.0], [60.0, 110.0, 200.0], 0.05, 0.075, 0.75, 0.07),
+        "a_" => vowel(820.0, 1500.0, 2550.0),
+        "i_" => vowel(300.0, 2280.0, 3050.0),
+        "u_" => vowel(320.0, 1550.0, 2350.0),
+        // Whispered, as Japanese does between voiceless consonants.
+        "i*" => Phone { voice: 0.0, breath: 0.28, ..vowel(300.0, 2280.0, 3050.0) },
+        "u*" => Phone { voice: 0.0, breath: 0.6, ..vowel(340.0, 1300.0, 2350.0) },
+        "e_" => vowel(640.0, 2200.0, 2650.0),
+        "o_" => vowel(480.0, 850.0, 2500.0),
+        "N_" => Phone { place: 0.64, gap: 0.02, nose: 1.0, voice: 0.55, bw: [60.0, 200.0, 240.0], ..vowel(300.0, 1250.0, 2350.0) },
+        "n_" => nasal([300.0, 1250.0, 2350.0], 0.5, 0.89),
+        "q_" => Phone { dur: 0.075, ..stop(.Tooth, 0.0, 0.0, B_NONE, 0.0) },
+        "k_" => stop(.Back, 0.0, 0.42, B_K, 0.03),
+        "g_" => Phone { dur: 0.05, ..stop(.Back, 0.2, 0.22, B_K, 0.0) },
+        "t_" => stop(.Tooth, 0.0, 0.34, B_T, 0.02),
+        "d_" => Phone { dur: 0.05, ..stop(.Tooth, 0.2, 0.22, B_T, 0.0) },
+        "s_" => fric(.Tooth, 0.095, 0.0, 0.30, B_S),
+        "z_" => fric(.Tooth, 0.075, 0.42, 0.18, B_S),
+        "sh_" => fric(.ToothSoft, 0.10, 0.0, 0.34, B_SHH),
+        "ch_" => Phone { dur: 0.10, ..affr(.ToothSoft, 0.0, 0.36, B_SHH) },
+        "j_" => Phone { dur: 0.085, ..affr(.ToothSoft, 0.2, 0.22, B_SHH) },
+        "f_" => fric(.Lip, 0.08, 0.0, 0.13, B_F),
+        "h_" => Phone { breath: 1.0, dur: 0.065, ..son(.Fricative, [500.0, 1500.0, 2500.0], [180.0, 150.0, 200.0], 1.0, 0.065, 0.0, 0.03) },
+        "r_" => Phone { place: 0.88, gap: 0.03, ..son(.Trill, [400.0, 1500.0, 2500.0], [90.0, 120.0, 180.0], 0.4, 0.045, 0.8, 0.03) },
+        "AA" => vowel(730.0, 1100.0, 2450.0),
+        "AE" => vowel(690.0, 1690.0, 2450.0),
+        "AH" => vowel(630.0, 1210.0, 2420.0),
+        "AO" => vowel(580.0, 890.0, 2430.0),
+        "AX" => vowel(500.0, 1400.0, 2450.0),
+        "EH" => vowel(550.0, 1800.0, 2500.0),
+        "ER" => vowel(480.0, 1400.0, 1950.0),
+        "IH" => vowel(400.0, 1970.0, 2560.0),
+        "IY" => vowel(285.0, 2270.0, 3000.0),
+        "UH" => vowel(440.0, 1050.0, 2250.0),
+        "UW" => diph([330.0, 1450.0, 2250.0], [310.0, 1280.0, 2250.0]),
+        "AY" => diph([750.0, 1200.0, 2450.0], [390.0, 2020.0, 2600.0]),
+        "EY" => diph([500.0, 1880.0, 2520.0], [320.0, 2240.0, 2850.0]),
+        "OY" => diph([540.0, 880.0, 2430.0], [380.0, 2000.0, 2550.0]),
+        "AW" => diph([740.0, 1300.0, 2450.0], [430.0, 930.0, 2300.0]),
+        "OW" => diph([540.0, 1080.0, 2400.0], [370.0, 830.0, 2300.0]),
+        "P" => stop(.Lip, 0.0, 0.30, B_P, 0.045),
+        "B" => stop(.Lip, 0.2, 0.20, B_P, 0.0),
+        "T" => stop(.Ridge, 0.0, 0.38, B_T, 0.055),
+        "D" => stop(.Ridge, 0.2, 0.26, B_T, 0.004),
+        "K" => stop(.Back, 0.0, 0.42, B_K, 0.060),
+        "G" => stop(.Back, 0.2, 0.28, B_K, 0.006),
+        "F" => fric(.Lip, 0.10, 0.0, 0.16, B_F),
+        "V" => fric(.Lip, 0.07, 0.55, 0.032, B_F),
+        "TH" => Phone { f: [280.0, 1350.0, 2550.0], place: 0.95, gap: 0.25, ..fric(.Ridge, 0.065, 0.0, 0.10, B_TH) },
+        // Between the teeth, almost shut: open any wider and it turns into an `l`.
+        "DH" => Phone { f: [280.0, 1350.0, 2550.0], place: 0.95, gap: 0.13, ..fric(.Ridge, 0.055, 0.8, 0.12, B_TH) },
+        "S" => fric(.Ridge, 0.11, 0.0, 0.32, B_S),
+        "Z" => fric(.Ridge, 0.085, 0.4, 0.19, B_S),
+        "SH" => fric(.Hush, 0.11, 0.0, 0.38, B_SH),
+        "ZH" => fric(.Hush, 0.08, 0.42, 0.22, B_SH),
+        "HH" => Phone { breath: 1.0, ..son(.Fricative, [500.0, 1500.0, 2500.0], [200.0, 150.0, 200.0], 1.0, 0.07, 0.0, 0.03) },
+        "CH" => affr(.Hush, 0.0, 0.40, B_SH),
+        "JH" => affr(.Hush, 0.2, 0.26, B_SH),
+        "M" => nasal([300.0, 1100.0, 2200.0], 0.4, 1.00),
+        "N" => nasal([300.0, 1600.0, 2600.0], 0.35, 0.88),
+        "NG" => nasal([300.0, 1900.0, 2400.0], 0.6, 0.62),
+        "L" => lateral([330.0, 1080.0, 2750.0]),
+        "R" => son(.Glide, [330.0, 1100.0, 1500.0], [70.0, 110.0, 130.0], 0.15, 0.075, 0.75, 0.06),
+        "W" => son(.Glide, [300.0, 640.0, 2150.0], [60.0, 90.0, 150.0], 0.05, 0.075, 0.7, 0.06),
+        "Y" => son(.Glide, [270.0, 2200.0, 3000.0], [60.0, 110.0, 200.0], 0.05, 0.07, 0.75, 0.065),
+        _ => return .None
+    }
+    .Some(p)
+}
