@@ -1,0 +1,271 @@
+namespace vavrik
+
+// Chooses the note of every syllable from what is heard, what is sung again elsewhere, and the key.
+
+priv const SCALE: [bool; 12] = [true, false, true, false, true, true, false, true, false, true, false, true]
+
+priv fn in_key(note: i64, key: u64) -> bool { SCALE[((note + 24 - key.to_i64()) % 12).to_u64()] }
+
+/// How much speaks for each of the `NOTES` notes, for one syllable.
+pub struct Say { v: [f64; 46] }
+
+/// A singer lands on a note and then slides away from it, so the second half of a syllable counts less and less.
+priv fn weight_in(u: f64) -> f64 { if u < 0.5 { 1.0 } else { 1.0 - 0.9 * (u - 0.5) / 0.5 } }
+
+/// The pitch moments that belong to a syllable.
+priv fn tune_span(w: Heard, n: u64) -> (u64, u64) {
+    let len = w.b - w.a
+    let a = std.num.min(((w.a + least(0.015, 0.1 * len)) * TUNE_RATE).ceil().to_u64(), n - 1)
+    let b = std.num.min(((w.b - 0.05 * len) * TUNE_RATE).to_u64() + 1, n)
+    (a, std.num.max(b, a + 1))
+}
+
+/// What the overtones say, and with a smaller say where the line of pitch rests.
+priv fn heard_notes(words: Vec<Heard>, p: Pitches, line: Vec<f64>) -> (Vec<Say>, Vec<Say>) {
+    let raw: Vec<Say> = []
+    let both: Vec<Say> = []
+    for w in words {
+        let (a, b) = tune_span(w, p.n)
+        let e = Say { v: [0.0; 46] }
+        let h = Say { v: [0.0; 46] }
+        let sum = 0.0
+        for t in a..b {
+            let g = weight_in(clamp((t.to_f64() / TUNE_RATE - w.a) / most(w.b - w.a, 0.01), 0.0, 1.0))
+            sum += g
+            for k in 0..NOTES {
+                e.v[k] += g * p.note(t, k)
+                h.v[k] += g * most(0.0, 1.0 - (line[t] - (LOWEST + k.to_i64()).to_f64()).abs() / 0.8)
+            }
+        }
+        let top = 0.000000001
+        for k in 0..NOTES { top = most(top, e.v[k]) }
+        let r = Say { v: [0.0; 46] }
+        let c = Say { v: [0.0; 46] }
+        for k in 0..NOTES {
+            r.v[k] = most(e.v[k], 0.0) / top
+            c.v[k] = r.v[k] + 0.3 * h.v[k] / sum
+        }
+        raw.push(r)
+        both.push(c)
+    }
+    (raw, both)
+}
+
+/// The words without what singers change from time to time.
+priv fn plain_sound(w: Heard) -> str {
+    let o = ""
+    for s in w.sounds { if s != "q_" { o.push("$s ") } }
+    o
+}
+
+priv fn moved(v: [f64; 46], by: i64) -> [f64; 46] {
+    let o: [f64; 46] = [0.0; 46]
+    for k in 0..NOTES {
+        let j = k.to_i64() - by
+        if j >= 0 && j < NOTES.to_i64() { o[k] = v[j.to_u64()] }
+    }
+    o
+}
+
+priv fn alike(a: [f64; 46], b: [f64; 46]) -> f64 {
+    let ab = 0.0
+    let aa = 0.0
+    let bb = 0.0
+    for k in 0..NOTES {
+        ab += a[k] * b[k]
+        aa += a[k] * a[k]
+        bb += b[k] * b[k]
+    }
+    ab / most((aa * bb).sqrt(), 0.000000001)
+}
+
+priv const RUN: u64 = 7
+
+/// Seven syllables sung again, to the same words, rhythm and nearly the same tune, though perhaps in another key,
+/// settle each other's doubtful notes.
+priv fn sung_again(says: Vec<Say>, words: Vec<Heard>) -> Vec<Say> {
+    let n = words.len()
+    let texts: Vec<str> = []
+    for w in words { texts.push(plain_sound(w)) }
+    let add: Vec<Say> = Vec.filled(n, Say { v: [0.0; 46] })
+    let count: Vec<f64> = Vec.filled(n, 0.0)
+    if n < RUN { return says.clone() }
+    for i in 0..n - RUN + 1 {
+        for j in 0..n - RUN + 1 {
+            if j < i + RUN && i < j + RUN { continue }
+            let same = true
+            for k in 0..RUN {
+                if texts[i + k] != texts[j + k] { same = false }
+                if same && k > 0 && ((words[i + k].a - words[i + k - 1].a) - (words[j + k].a - words[j + k - 1].a)).abs() > 0.12 { same = false }
+                if !same { break }
+            }
+            if !same { continue }
+            let by: i64 = 0
+            let best = -1.0
+            for s in [0i64, -1, 1, 2, -2] {
+                let sum = 0.0
+                for k in 0..RUN { sum += alike(says[i + k].v, moved(says[j + k].v, s)) }
+                if sum > best + 0.000001 {
+                    best = sum
+                    by = s
+                }
+            }
+            if best / RUN.to_f64() < 0.6 { continue }
+            for k in 0..RUN {
+                let v = moved(says[j + k].v, by)
+                for q in 0..NOTES { add[i + k].v[q] += v[q] }
+                count[i + k] += 1.0
+            }
+        }
+    }
+    let out = says.clone()
+    for i in 0..n {
+        if count[i] == 0.0 { continue }
+        for q in 0..NOTES { out[i].v[q] = 0.5 * says[i].v[q] + 0.5 * add[i].v[q] / count[i] }
+    }
+    out
+}
+
+/// The major key at every syllable. It changes only for a good reason.
+priv fn key_line(says: Vec<Say>, words: Vec<Heard>) -> Vec<u64> {
+    let a: [f64; 12] = [0.0; 12]
+    let back: Vec<[u8; 12]> = []
+    for i in 0..words.len() {
+        let top = -1.0
+        for k in 0..NOTES { top = most(top, says[i].v[k]) }
+        let len = least(least(words[i].b - words[i].a, 0.4) / 0.15, 2.0)
+        let best: u64 = 0
+        for q in 1..12u64 { if a[q] > a[best] { best = q } }
+        let from: [u8; 12] = [0; 12]
+        let next: [f64; 12] = [0.0; 12]
+        for q in 0..12u64 {
+            let stay = i == 0 || a[q] >= a[best] - 6.0
+            from[q] = if stay { q.to_u8() } else { best.to_u8() }
+            let fits = 0.0
+            for k in 0..NOTES { if in_key(LOWEST + k.to_i64(), q) { fits = most(fits, says[i].v[k]) } }
+            next[q] = (if stay { a[q] } else { a[best] - 6.0 }) + (fits - top) * len
+        }
+        a = next
+        back.push(from)
+    }
+    let q: u64 = 0
+    for k in 1..12u64 { if a[k] > a[q] { q = k } }
+    let out: Vec<u64> = Vec.filled(words.len(), 0)
+    let i = words.len()
+    while i > 0 {
+        i -= 1
+        out[i] = q
+        q = back[i][q].to_u64()
+    }
+    out
+}
+
+/// The likeliest tune: what is heard, in the key, without needless leaps.
+priv fn tune_of(says: Vec<Say>, words: Vec<Heard>) -> Vec<u64> {
+    let a = says[0].v
+    let back: Vec<[u8; 46]> = [[0; 46]]
+    for i in 1..words.len() {
+        let g = if words[i].a - words[i - 1].b > 0.15 { 0.3 } else { 1.0 }
+        let next: [f64; 46] = [0.0; 46]
+        let from: [u8; 46] = [0; 46]
+        for k in 0..NOTES {
+            let v = -1000000.0
+            for j in 0..NOTES {
+                let d = if j > k { j - k } else { k - j }
+                let u = a[j] - g * (0.02 * d.to_f64() + (if d >= 10 { 0.05 } else { 0.0 }))
+                if u > v {
+                    v = u
+                    from[k] = j.to_u8()
+                }
+            }
+            next[k] = v + says[i].v[k]
+        }
+        a = next
+        back.push(from)
+    }
+    let k: u64 = 0
+    for j in 1..NOTES { if a[j] > a[k] { k = j } }
+    let out: Vec<u64> = Vec.filled(words.len(), 0)
+    let i = words.len()
+    while i > 0 {
+        i -= 1
+        out[i] = k
+        k = back[i][k].to_u64()
+    }
+    out
+}
+
+/// Whether the note an octave away is heard at least `share` as strongly.
+priv fn also(e: Say, k: u64, by: i64, share: f64) -> bool {
+    let j = k.to_i64() + by
+    j >= 0 && j < NOTES.to_i64() && e.v[j.to_u64()] >= share * e.v[k]
+}
+
+priv fn apart(a: u64, b: u64) -> f64 { (a.to_f64() - b.to_f64()).abs() }
+
+/// Where a second voice doubles the lead an octave away nearly all the time, single notes say little about
+/// which octave is the lead's: then the singer stays near where they are around that moment.
+priv fn settle_octaves(raw: Vec<Say>, mut tune: Vec<u64>, words: Vec<Heard>) -> bool {
+    let twice = 0.0
+    let all = 0.0
+    for i in 0..tune.len() {
+        let d = words[i].b - words[i].a
+        all += d
+        if also(raw[i], tune[i], 12, 0.7) || also(raw[i], tune[i], -12, 0.7) { twice += d }
+    }
+    if twice < 0.6 * all { return false }
+    for _ in 0..4u64 {
+        for i in 0..tune.len() {
+            let low = also(raw[i], tune[i], -12, 0.5)
+            let high = also(raw[i], tune[i], 12, 0.5)
+            if !low && !high { continue }
+            let around: [f64; 46] = [0.0; 46]
+            let sum = 0.0
+            for j in 0..tune.len() {
+                let w = (0.0 - (words[j].a - words[i].a).abs() / 30.0).exp() * (words[j].b - words[j].a)
+                around[tune[j]] += w
+                sum += w
+            }
+            let mid: u64 = 0
+            let run = around[0]
+            while run < sum / 2.0 && mid + 1 < NOTES {
+                mid += 1
+                run += around[mid]
+            }
+            if apart(tune[i], mid) < 7.0 { continue }
+            let k = tune[i]
+            if low && apart(tune[i] - 12, mid) + 0.5 < apart(k, mid) { k = tune[i] - 12 }
+            if high && apart(tune[i] + 12, mid) + 0.5 < apart(k, mid) { k = tune[i] + 12 }
+            tune[i] = k
+        }
+    }
+    true
+}
+
+/// The tune of a song, and what is doubtful about it.
+pub struct Tuned {
+    /// MIDI numbers.
+    notes: Vec<i64>,
+    keys: Vec<u64>,
+    /// How far ahead of the next best note each one is, from 0.
+    lead: Vec<f64>, second: Vec<i64>,
+    doubled: bool
+}
+
+priv fn find_tune(words: Vec<Heard>, p: Pitches, line: Vec<f64>) -> Tuned {
+    let (raw, both) = heard_notes(words, p, line)
+    let says = sung_again(both, words)
+    let keys = key_line(says, words)
+    for i in 0..words.len() { for k in 0..NOTES { if !in_key(LOWEST + k.to_i64(), keys[i]) { says[i].v[k] -= 0.6 } } }
+    let tune = tune_of(says, words)
+    let doubled = settle_octaves(raw, mut tune, words)
+    let out = Tuned { notes: [], keys, lead: [], second: [], doubled }
+    for i in 0..words.len() {
+        let next = if tune[i] == 0 { 1u64 } else { 0u64 }
+        for k in 0..NOTES { if k != tune[i] && says[i].v[k] > says[i].v[next] { next = k } }
+        out.notes.push(LOWEST + tune[i].to_i64())
+        out.lead.push(says[i].v[tune[i]] - says[i].v[next])
+        out.second.push(LOWEST + next.to_i64())
+    }
+    out
+}

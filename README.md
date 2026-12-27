@@ -32,9 +32,17 @@ The result is `hello/mix.wav`, with his voice alone in `hello/voice.wav`. Pitche
     vavrik song SONG             sing and mix it
     vavrik record SONG           sing it in parts and mix it like a record: record/mix.wav
     vavrik band SONG             his own instruments play band.txt (`vavrik guide band` explains it)
+    vavrik read SONG SINGER.wav MUSIC.wav LYRICS.txt
+                                 make a song from another singer's track
     vavrik undo | new | set | measure
 
 Edits rewrite only the lines they change and keep the old files in the song's `history`. The measurements find mistakes. They can't tell you whether it sounds good.
+
+## Start from a song that exists
+
+`vavrik read` takes a singer's isolated track, the instrumental and the lyrics (kana, English or Russian, no kanji) and writes the whole song folder: when each syllable is sung, on which note, the key and the tempo. He learns what the words sound like by singing them himself first, then listens. Only timing, tune and loudness are taken, never sound. You bring the two tracks, 48 kHz and in time with each other.
+
+It is a first draft, not a finished cover. On four test songs, 80 to 94 % of the syllables were within 50 ms and 79 to 94 % of the notes were right. Fast words, doubled voices and heavy echo make it worse. `doubts.txt` lists what to check first.
 
 ## How the voice works
 
@@ -57,6 +65,7 @@ Edits rewrite only the lines they change and keep the old files in the song's `h
 - `record.txt`: how `vavrik record` mixes. `bpm`; then `all` for the whole song, `each` for every verse, `verse N` for one. `over` is how many dB his words lie over the music (6 to 8 works well), `body` the most his low part may; `wide` doubles, `third` harmony, `low` octave below, `plate`, `hall`, `echo`; `match` how far his tone is pulled to a reference (keep it low), `warm`, `air`, `hp`, `gain`. `match`, `warm`, `air`, `hp`, `gain`, `high`, `duck`, `trim` and `echo_beats` go after `all`, the others after `each` or `verse N`. `third` needs the key in `harmony.txt`.
 - `guide.txt`: written by `vavrik measure` from a reference singer's track: when each syllable starts and ends, its verse, its loudness, and the overall tone. No sound is taken from it.
 - `harmony.txt`: `SECONDS KEY` lines, 0 for C up to 11 for B.
+- `doubts.txt`: written by `vavrik read`: what it was not sure of, and where effects lie on the singer's voice.
 
 ## Score format
 
@@ -70,7 +79,7 @@ Lengths are beats: `tempo 60` at the top makes them seconds, and without a tempo
 
 - Fast English lines and `th` are his weakest spots.
 - Above C#4 as written he only whistles.
-- Matching a new song's timing and pitch to an existing recording is not part of this repository. You write the notes.
+- `vavrik read` makes mistakes that someone has to find by listening.
 - No songs are included, because the ones he has sung so far are covers.
 
 ## How it was made

@@ -1,0 +1,90 @@
+namespace vavrik
+
+test "lyrics become syllables, lines and verses" {
+    let w = read_lyrics("きょうは、もっと\nI love it   % not this\n\nねーこ")?
+    let text = ""
+    for x in w { text.push("${x.text}|") }
+    assert text.starts_with("きょ|う|は|もっ|と|") && text.ends_with("|ねー|こ|")
+    assert w[1].or_text == "お" && w[2].or_text.is_empty()
+    assert w[0].starts && !w[1].starts && w[3].starts
+    assert w[4].line == 0 && w[5].line == 1 && w[w.len() - 1].line == 2
+    assert w[5].verse == 1 && w[w.len() - 1].verse == 2
+}
+
+test "lyrics he cannot read are refused with the line" {
+    for (text, want) in [("か\n歌う", "line 2"), ("か\n#", "line 2"), ("\n \n", "empty")] {
+        let why = ""
+        let _ = read_lyrics(text) catch { Unreadable { why: w } => {
+            why = w
+            let none: Vec<Heard> = []
+            none
+        } }
+        assert why.contains(want)
+    }
+}
+
+test "two known words are not taken for one unknown word" {
+    let w = read_lyrics("under little after falling")?
+    let score = ""
+    for x in w { score.push("A2 0.3 ${x.text} % \"${x.label}\"\n") }
+    let song = parse_score(score)?
+    assert song.guessed.is_empty()
+    for i in 0..w.len() { assert song.notes[i].starts == w[i].starts }
+}
+
+test "a note away from its key is known" {
+    assert in_key(60, 0) && !in_key(61, 0) && in_key(61, 1) && in_key(53, 8) && !in_key(57, 8)
+}
+
+test "taking a ring away leaves the voice and lowers what follows" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // A tone of one second whose echo dies 30 dB a second.
+        let x: Vec<f64> = []
+        let ring = 0.0
+        for i in 0..48000u64 {
+            let on = i >= 8000 && i < 24000
+            ring = if on { least(ring + 0.0002, 0.4) } else { ring * std.f64.pow(10.0, -1.5 / EAR) }
+            x.push((if on { 0.5 } else { 0.0 }) * (i.to_f64() * 0.2).sin() + 0.5 * ring * (i.to_f64() * 0.2 + 1.0).sin())
+        }
+        let y = dried(x, Ring { level: -4.0, speed: 30.0 })
+        assert y.len() == x.len()
+        assert (power_in(y, 0.7, 1.4) - power_in(x, 0.7, 1.4)).abs() < 4.0
+        assert power_in(y, 1.7, 1.9) < power_in(x, 1.7, 1.9) - 8.0
+    }
+}
+
+/// Two verses for him to sing and then to find again: times in seconds, notes as written.
+priv const FOUND_AGAIN: str = "tempo 60\nR 0.8\nF2 0.3 さ\nG2 0.3 か\nA2 0.5 な\nR 0.6\nC3 0.3 み\nA#2 0.3 ど\nA2 0.6 り\nR 1.0\nF2 0.3 も\nA2 0.3 り\nC3 0.6 へ\nR 0.6\nD3 0.3 い\nC3 0.3 こ\nF2 0.7 う\nR 1\n"
+
+@timeout(ms: 60000)
+test "he finds his own words and notes again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        let song = parse_score(FOUND_AGAIN)?
+        let want: Vec<(f64, f64)> = []
+        for n in song.notes { want.push((n.at, n.midi)) }
+        let take = sing(song, Voice { scale: 17.5 / 14.8, studio: 1.0, life: 1.0, flesh: 1.0, flow: 1.0, ..find_voice("m") ?? tiny() })
+        std.sys.Fs.make_dir_all("/in")?
+        std.sys.Fs.write("/in/singer.wav", wav_bytes(take.sound))?
+        std.sys.Fs.write("/in/music.wav", wav_bytes(take.sound))?
+        std.sys.Fs.write_atomic("/in/words.txt", "さかな\nみどり\n\nもりへ\nいこう\n")?
+        let said = read_song("/song", "/in/singer.wav", "/in/music.wav", "/in/words.txt")?
+        assert said.contains("12 syllables in 2 verses")
+        let d = opened("/song")?
+        let got = spans(d.tune.pages[0])
+        assert got.len() == want.len()
+        let read = parse_score(std.sys.Fs.read_text("/song/lead.txt")?)?
+        let right: u64 = 0
+        for i in 0..got.len() {
+            assert (got[i].at + d.home.offset - want[i].0).abs() < 0.08
+            if (read.notes[i].midi - want[i].1).abs() < 0.5 { right += 1 }
+        }
+        assert right >= 11
+        for name in ["record.txt", "guide.txt", "harmony.txt", "doubts.txt", "backing.wav"] { assert std.sys.Fs.exists("/song/$name")? }
+        let refused = false
+        let _ = read_song("/song", "/in/singer.wav", "/in/music.wav", "/in/words.txt") catch { _ => {
+            refused = true
+            ""
+        } }
+        assert refused
+    } }
+}

@@ -15,6 +15,7 @@ LOOP
   vavrik record SONG                  finished record in SONG/record (needs record.txt and guide.txt; 1-2 minutes)
   vavrik undo SONG                    back to before the last `do`, `set` or `measure`; again goes further back
   vavrik new SONG [BACKING.wav]       empty song in his current voice; the backing must be 48 kHz
+  vavrik read SONG SINGER.wav MUSIC.wav LYRICS.txt  new song from another singer: finds when each word is sung and on which note, see READING
   vavrik set SONG "throat 16.5" "studio 1" ...      his voice and the music, see SETTINGS
   vavrik band SONG [apart]            his own instruments play SONG/band.txt into band.wav; see `vavrik guide band`
   vavrik measure SONG SINGER.wav 4.1 25.9 ...       writes guide.txt from the original singer's track (48 kHz, in time with
@@ -49,6 +50,15 @@ SETTINGS
   gentle 0..1   clear 0..1   studio 0..1   throat 12..20
   remove level|length|gentle|clear       remove track NAME
   record.txt (text, by hand): README.md explains it.
+
+READING ANOTHER SINGER
+  SINGER.wav is the singer alone, MUSIC.wav the song without the singer: both 48 kHz, starting at the same moment. Vavrik cannot separate them for you.
+  LYRICS.txt: every word in the order it is sung, repeats too, one phrase a line, an empty line between verses. Kana as it is sung (は as わ,
+  を as お, no kanji), English or Russian words, freely mixed. A wrong or missing line shifts its neighbours, so get this right first.
+  It makes a whole song: score, music, mix.txt, record.txt, guide.txt, harmony.txt and doubts.txt. It takes under a minute.
+  It gets things wrong, more so with fast words, doubled voices, echo and reverb. doubts.txt names about half of the mistakes, with the time and
+  the other note it could be, and says where effects lie on the singer's voice. Fix those with `do`, then let a person listen.
+  If you move notes in time, run `measure` again before `record`.
 
 WRITING FOR HIM
   Pitches are written an octave below what is heard. His finished songs lie between G#1 and E3 and never leave F#1..A3; above C#4 he only whistles.

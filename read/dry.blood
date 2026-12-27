@@ -1,0 +1,72 @@
+namespace vavrik
+
+// Takes echo and reverb off a singer before listening closely. Only for his ears: none of this sound is kept.
+
+/// How a room or an echo rings on: how loud it is beside a steady voice, dB, and how fast it dies, dB a second.
+pub struct Ring { level: f64, speed: f64 }
+
+/// Measured where a line ends and nothing follows for a while. None if there are too few such places or it dies away at once.
+priv fn ring_of(words: Vec<Heard>, mid: Vec<f64>) -> Option<Ring> {
+    let near: Vec<f64> = []
+    let slope: Vec<f64> = []
+    for i in 0..words.len() {
+        let b = words[i].b
+        let next = if i + 1 < words.len() { words[i + 1].on } else { b + 9.0 }
+        if next - b < 0.45 { continue }
+        let voice = power_in(mid, most(b - 0.25, words[i].a), b - 0.03)
+        let soon = power_in(mid, b + 0.15, b + 0.35)
+        near.push(voice - soon)
+        if next - b > 0.8 && voice - soon < RINGS + 6.0 { slope.push(clamp((soon - power_in(mid, b + 0.45, b + 0.65)) / 0.3, 8.0, 90.0)) }
+    }
+    if near.len() < 4 || median(near) > RINGS { return .None }
+    let speed = if slope.len() > 1 { median(slope) } else { 35.0 }
+    .Some(Ring { level: least(0.25 * speed - median(near), -1.0), speed })
+}
+
+/// A voice that has died down by this many dB a quarter of a second later has no ring worth measuring.
+priv const RINGS: f64 = 26.0
+
+/// What is left of a sound when its ring is taken away, piece of the spectrum by piece.
+priv fn dried(x: Vec<f64>, r: Ring) -> Vec<f64> needs { std.tasks.Tasks } {
+    let f = Fft.new(512)
+    let out: Vec<f64> = Vec.filled(x.len(), 0.0)
+    let win: Vec<f64> = []
+    for i in 0..512u64 { win.push((0.5 - 0.5 * (2.0 * PI * (i.to_f64() + 0.5) / 512.0).cos()).sqrt()) }
+    let keep = std.f64.pow(10.0, (0.0 - r.speed) * 0.008 / 10.0)
+    let share = std.f64.pow(10.0, r.level / 10.0)
+    // Every piece starts half a second early, so its ring has built up.
+    let parts = std.tasks.par_map(blocks(x.len() / 128, 1500)) { b =>
+        let ring: Vec<f64> = Vec.filled(257, 0.0)
+        let late: Vec<Vec<f64>> = []
+        let o: Vec<f64> = Vec.filled((b.1 - b.0) * 128 + 512, 0.0)
+        for h in (if b.0 > 120 { b.0 - 120 } else { 0 })..b.1 {
+            let re: Vec<f64> = Vec.filled(512, 0.0)
+            let im: Vec<f64> = Vec.filled(512, 0.0)
+            for i in 0..512u64 { if h * 128 + i < x.len() { re[i] = x[h * 128 + i] * win[i] } }
+            f.run(mut re, mut im)
+            let dry: Vec<f64> = []
+            for k in 0..257u64 {
+                let p = re[k] * re[k] + im[k] * im[k]
+                // The first 40 ms of a ring belong to the sound itself.
+                let fed = if late.len() >= 5 { late[late.len() - 5][k] } else { 0.0 }
+                ring[k] = keep * ring[k] + (1.0 - keep) * share * fed
+                let d = most(p - ring[k], 0.01 * p)
+                dry.push(d)
+                let g = (d / most(p, 0.000000000000001)).sqrt()
+                re[k] *= g
+                im[k] *= g
+                if k > 0 && k < 256 {
+                    re[512 - k] = re[k]
+                    im[512 - k] = 0.0 - im[k]
+                }
+            }
+            late.push(move dry)
+            if h < b.0 { continue }
+            f.back(mut re, mut im)
+            for i in 0..512u64 { o[(h - b.0) * 128 + i] += re[i] * win[i] / 2.0 }
+        }
+        (b.0 * 128, o)
+    }
+    for p in parts { for i in 0..p.1.len() { if p.0 + i < out.len() { out[p.0 + i] += p.1[i] } } }
+    out
+}

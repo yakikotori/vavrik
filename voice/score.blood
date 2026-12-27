@@ -180,11 +180,13 @@ priv fn find_words(mut song: Song, spelled: Vec<str>) {
 }
 
 /// How many syllables the word that begins here has, 0 if it cannot be told, and its sounds if they were a guess.
-/// The longest word wins, unless he does not know it and every piece also reads as a word of its own.
+/// The longest word wins, unless he does not know it and every piece also reads as a word of its own,
+/// or it is only two words he does know, one after the other.
 priv fn word_at(all: Vec<Spelled>, k: u64) -> (u64, str) {
     let word = ""
     let whole = ""
     let size: u64 = 0
+    let known: u64 = 0
     let apart = true
     for n in 1..9u64 {
         if k + n > all.len() || all[k + n - 1].label.is_empty() { break }
@@ -196,6 +198,10 @@ priv fn word_at(all: Vec<Spelled>, k: u64) -> (u64, str) {
         let same = true
         for i in 0..n { if r.starts[i] != (i == 0) || r.syllables[i] != all[k + i].sounds { same = false } }
         if !same || (n > 1 && apart && r.guessed.len() > 0) { continue }
+        if r.guessed.is_empty() { known = n } else if known > 0 {
+            let (next, guess) = word_at(all, k + known)
+            if next > 0 && guess.is_empty() { continue }
+        }
         size = n
         whole = word.clone()
     }

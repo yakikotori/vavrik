@@ -1,0 +1,141 @@
+namespace vavrik
+
+// `vavrik read`: from a singer's track, the music and the lyrics to a song he can sing.
+
+priv fn sound_in(path: str) -> Vec<Pair> needs { std.sys.Fs } fails { Unreadable, std.sys.IoError } {
+    let b = std.sys.Fs.read(path)?
+    wav_read(b) catch { Unreadable { why } => fail typo("$path: $why") }
+}
+
+priv fn read_song(dir: str, vocal: str, music: str, lyrics: str) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Unreadable, std.sys.IoError, std.Malformed } {
+    let there = song_file(dir)?
+    if there.len() > 0 { fail typo("$dir already has $there; choose another folder for the new song") }
+    let words = read_lyrics(std.sys.Fs.read_text(lyrics)?)?
+    let singer = sound_in(vocal)?
+    let back = sound_in(music)?
+    let y = split_pairs(singer, singer.len())
+    if singer.len() < 48000 { fail typo("$vocal is shorter than a second") }
+    let sides = Vec.with_capacity<f32>(y.len())
+    for i in 0..y.len() { sides.push((y.l[i] - y.r[i]) / 2.0) }
+    let mid = thirded(middle(y))
+    let side = thirded(sides)
+    let c = colour_of(mid)
+    let p = pitches_of(mid, side)
+    let line = pitch_line(p)
+    time_words(mut words, c, line, ROUNDS)?
+    let ringing = false
+    for _ in 0..2u64 {
+        // Whether taking echo and reverb away helps shows in how well the listens agree.
+        if torn(words) < 0.012 { break }
+        let r = ring_of(words, mid) ?? Ring { level: -4.0, speed: 25.0 }
+        let clean = dried(mid, r)
+        let c2 = colour_of(clean)
+        let p2 = pitches_of(clean, dried(side, r))
+        let line2 = pitch_line(p2)
+        let again = words.clone()
+        time_words(mut again, c2, line2, ROUNDS)?
+        if torn(again) > 0.75 * torn(words) { break }
+        words = again
+        p = p2
+        line = line2
+        ringing = true
+        if ring_of(words, mid).is_none() { break }
+    }
+    let trust = torn(words)
+    let tune = find_tune(words, p, line)
+    let offset = most(words[0].a - 0.35, -0.35)
+    let down = way_down(tune, words)
+    let power = power_of(words, tune, levels_of(words, mid))
+    let bpm = tempo_of(thirded(middle(split_pairs(back, back.len()))))
+    let (doubts, times, pitches) = doubts_text(words, tune, down, worn_on(words, lines_of(words), mid, side))
+    let harmony = ""
+    let starts: Vec<f64> = []
+    for i in 0..words.len() {
+        if i == 0 || tune.keys[i] != tune.keys[i - 1] { harmony.push("${if i == 0 { "0" } else { fixed(words[i].a, 2) }} ${tune.keys[i]}\n") }
+        if i == 0 || words[i].verse != words[i - 1].verse { starts.push(words[i].a - 0.05) }
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    let _ = std.sys.Fs.copy_file(music, "$dir/backing.wav")?
+    std.sys.Fs.write_atomic("$dir/lead.txt", score_text(words, tune, down, power, levels_of(words, mid)))?
+    std.sys.Fs.write_atomic("$dir/harmony.txt", harmony)?
+    std.sys.Fs.write_atomic("$dir/record.txt", record_text(bpm, power))?
+    std.sys.Fs.write_atomic("$dir/doubts.txt", doubts)?
+    std.sys.Fs.write_atomic("$dir/mix.txt", "backing backing.wav 0\ntrack lead m 0 0\nthroat 14.8\nstudio 1\nlife 1\nflesh 1\nflow 1\noffset ${fixed(offset, 4)}\nlength ${fixed(back.len().to_f64() / RATE, 2)}\n")?
+    std.sys.Fs.write_atomic("$dir/guide.txt", guide_text(opened(dir)?, y, starts))?
+    "made $dir: ${words.len()} syllables in ${starts.len()} verses, about ${fixed(bpm, 1)} beats a minute, sung ${down / 12} octaves below the singer\n${if ringing { "echo or reverb was taken off the singer before listening\n" } else { "" }}${if trust < 0.01 { "he heard the words clearly" } else if trust < 0.03 { "he heard most words well, some lines may be misplaced" } else { "he heard the words badly: expect a good part of them to be misplaced. A cleaner vocal track would help" }}\nnot sure of the time of $times and the note of $pitches; $dir/doubts.txt lists them, but not every mistake. Check those first, then `vavrik song $dir`\n"
+}
+
+/// How far the listens lie apart on average, seconds.
+priv fn torn(words: Vec<Heard>) -> f64 {
+    let sum = 0.0
+    for w in words { sum += least(w.apart, 0.3) }
+    sum / most(words.len().to_f64(), 1.0)
+}
+
+/// How far down he sings it: whole octaves, to where he is at home.
+priv fn way_down(tune: Tuned, words: Vec<Heard>) -> i64 {
+    let v: Vec<f64> = []
+    for i in 0..words.len() { for _ in 0..std.num.max(((words[i].b - words[i].a) * 20.0).to_u64(), 1) { v.push(tune.notes[i].to_f64()) } }
+    ((median(v) - 41.0) / 12.0).round().to_i64() * 12
+}
+
+/// Loudness of each syllable in dB.
+priv fn levels_of(words: Vec<Heard>, mid: Vec<f64>) -> Vec<f64> {
+    let o: Vec<f64> = []
+    for w in words {
+        let sum = 0.0
+        let a = std.num.min((w.a * EAR).to_u64(), mid.len())
+        let b = std.num.min(std.num.max((w.b * EAR).to_u64(), a + 100), mid.len())
+        for i in a..b { sum += mid[i] * mid[i] }
+        o.push(10.0 * (sum / most((b - a).to_f64(), 1.0) + 0.000000001).log10())
+    }
+    o
+}
+
+/// How big each verse is beside the calmest and the biggest, 0 to 1. The first entry stands for no verse.
+priv fn power_of(words: Vec<Heard>, tune: Tuned, level: Vec<f64>) -> Vec<f64> {
+    let o: Vec<f64> = [0.0]
+    let lo = 1000.0
+    let hi = -1000.0
+    for v in 1..words[words.len() - 1].verse + 1 {
+        let l: Vec<f64> = []
+        let h: Vec<f64> = []
+        for i in 0..words.len() { if words[i].verse == v {
+            l.push(level[i])
+            h.push(tune.notes[i].to_f64())
+        } }
+        let p = median(h) + 0.35 * median(l)
+        lo = least(lo, p)
+        hi = most(hi, p)
+        o.push(p)
+    }
+    for v in 1..o.len() { o[v] = if hi > lo { (o[v] - lo) / (hi - lo) } else { 0.5 } }
+    o
+}
+
+priv fn score_text(words: Vec<Heard>, tune: Tuned, down: i64, power: Vec<f64>, level: Vec<f64>) -> str {
+    let notes: Vec<f64> = []
+    for n in tune.notes { notes.push(n.to_f64()) }
+    let usual_level: Vec<f64> = [0.0]
+    for v in 1..power.len() {
+        let l: Vec<f64> = []
+        for i in 0..words.len() { if words[i].verse == v { l.push(level[i]) } }
+        usual_level.push(median(l))
+    }
+    let home = median(notes)
+    let o = "% Read from the singer's track. Lengths are in seconds.\ntempo 60\n"
+    let now = words[0].a
+    for i in 0..words.len() {
+        let w: view Heard = words[i]
+        if w.a - now > 0.0005 { o.push("R ${fixed(w.a - now, 4)}\n") }
+        let from = most(w.a, now)
+        let big = power[w.verse]
+        let ends = i + 1 == words.len() || words[i + 1].a - w.b > 0.12
+        let loud = clamp((clamp(0.68 + (level[i] - usual_level[w.verse]) / 22.0, 0.42, 0.98)) * (0.92 + 0.12 * big), 0.4, 0.98)
+        let push = clamp(clamp((notes[i] - home) / 6.0, -1.0, 1.0) * 0.65 + (big - 0.5) * 1.1 - (if ends { 0.25 } else { 0.0 }), -1.0, 1.0)
+        let spelling = if w.label.len() > 0 { " % \"${w.label}\"" } else { "" }
+        o.push("${pitch_name((tune.notes[i] - down).to_f64())} ${fixed(most(w.b - from, 0.03), 4)} ${w.text} loud=${fixed(loud, 2)} push=${fixed(push, 2)}$spelling\n")
+        now = from + most(w.b - from, 0.03)
+    }
+    o
+}

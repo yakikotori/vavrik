@@ -1,0 +1,172 @@
+namespace vavrik
+
+// What the reader is not sure of, and which effects lie on the singer's voice.
+
+/// Several beats a minute fit a song; this finds the one people would tap.
+priv fn tempo_of(music: Vec<f64>) -> f64 needs { std.tasks.Tasks } {
+    let c = colour_of(music)
+    let hits: Vec<f64> = Vec.filled(c.n, 0.0)
+    for t in 1..c.n { hits[t] = clamp(loud_at(c, t) - loud_at(c, t - 1), 0.0, 6.0) }
+    let sum = 0.0
+    for h in hits { sum += h }
+    let mean = sum / most(c.n.to_f64(), 1.0)
+    for t in 0..c.n { hits[t] -= mean }
+    let ids: Vec<u64> = []
+    for k in 0..521u64 { ids.push(k) }
+    let score = std.tasks.par_map(ids) { k =>
+        let bpm = 70.0 + k.to_f64() / 4.0
+        let v = 0.0
+        for m in [1.0f64, 2.0, 4.0, 8.0] {
+            let lag = 60.0 / bpm * m * WORD_RATE
+            let whole = lag.to_u64()
+            let part = lag - whole.to_f64()
+            let t: u64 = 0
+            while t + whole + 1 < c.n {
+                v += hits[t] * lerp(hits[t + whole], hits[t + whole + 1], part)
+                t += 1
+            }
+        }
+        let far = (bpm / 135.0).log2()
+        v * (0.0 - far * far * 1.2).exp()
+    }
+    let best: u64 = 0
+    for k in 1..521u64 { if score[k] > score[best] { best = k } }
+    70.0 + best.to_f64() / 4.0
+}
+
+/// What lies on the voice during one line of the lyrics.
+pub struct Worn {
+    /// How loud the sides are beside the middle, dB.
+    wide: f64,
+    /// Lows and highs beside the middle of the voice, dB.
+    low: f64, high: f64,
+    /// How far the voice has died down a moment after the line, dB; 99 if something follows at once.
+    fall: f64
+}
+
+priv fn power_in(x: Vec<f64>, a: f64, b: f64) -> f64 {
+    let from = std.num.min((most(a, 0.0) * EAR).to_u64(), x.len())
+    let to = std.num.min((most(b, 0.0) * EAR).to_u64(), x.len())
+    let sum = 0.0
+    for i in from..to { sum += x[i] * x[i] }
+    10.0 * (sum / most((to - from).to_f64(), 1.0) + 0.00000000001).log10()
+}
+
+priv fn worn_on(words: Vec<Heard>, lines: Vec<(u64, u64)>, mid: Vec<f64>, side: Vec<f64>) -> Vec<Worn> needs { std.tasks.Tasks } {
+    let f = Fft.new(1024)
+    let ids: Vec<u64> = []
+    for k in 0..lines.len() { ids.push(k) }
+    std.tasks.par_map(ids) { k =>
+        let a = words[lines[k].0].on
+        let b = words[lines[k].1 - 1].b
+        let bands: [f64; 3] = [0.0, 0.0, 0.0]
+        let at = (a * EAR).to_u64()
+        while at + 1024 <= std.num.min((b * EAR).to_u64(), mid.len()) {
+            let re: Vec<f64> = Vec.filled(1024, 0.0)
+            let im: Vec<f64> = Vec.filled(1024, 0.0)
+            for i in 0..1024u64 { re[i] = mid[at + i] * (0.5 - 0.5 * (2.0 * PI * i.to_f64() / 1024.0).cos()) }
+            f.run(mut re, mut im)
+            for i in 8..500u64 {
+                let hz = i.to_f64() * EAR / 1024.0
+                let p = re[i] * re[i] + im[i] * im[i]
+                if hz < 330.0 { bands[0] += p } else if hz > 600.0 && hz < 2800.0 { bands[1] += p } else if hz > 4500.0 { bands[2] += p }
+            }
+            at += 1024
+        }
+        let db = [0.0f64, 0.0, 0.0]
+        for i in 0..3u64 { db[i] = 10.0 * (bands[i] + 0.0000000001).log10() }
+        let next = if k + 1 < lines.len() { words[lines[k + 1].0].on } else { b + 9.0 }
+        let fall = if next - b > 0.45 { power_in(mid, most(b - 0.2, a), b - 0.05) - power_in(mid, b + 0.15, b + 0.35) } else { 99.0 }
+        Worn { wide: power_in(side, a, b) - power_in(mid, a, b), low: db[0] - db[1], high: db[2] - db[1], fall }
+    }
+}
+
+/// `1:02.35`, a moment of the music.
+priv fn clock(t: f64) -> str {
+    let m = (t / 60.0).to_u64()
+    let s = t - m.to_f64() * 60.0
+    "$m:${if s < 9.995 { "0" } else { "" }}${fixed(s, 2)}"
+}
+
+/// Neighbouring lines that share something, told as one stretch.
+priv fn stretches(words: Vec<Heard>, lines: Vec<(u64, u64)>, has: Vec<bool>) -> str {
+    let o = ""
+    let k: u64 = 0
+    while k < lines.len() {
+        if !has[k] {
+            k += 1
+            continue
+        }
+        let j = k
+        while j + 1 < lines.len() && has[j + 1] { j += 1 }
+        o.push("  ${clock(words[lines[k].0].on)}-${clock(words[lines[j].1 - 1].b)}\n")
+        k = j + 1
+    }
+    o
+}
+
+priv fn effects_text(words: Vec<Heard>, worn: Vec<Worn>) -> str {
+    let lines = lines_of(words)
+    let falls: Vec<f64> = []
+    let highs: Vec<f64> = []
+    let lows: Vec<f64> = []
+    for w in worn {
+        if w.fall < 99.0 { falls.push(w.fall) }
+        highs.push(w.high)
+        lows.push(w.low)
+    }
+    let o = ""
+    let wide: Vec<bool> = []
+    let thin: Vec<bool> = []
+    let wet: Vec<bool> = []
+    for w in worn {
+        wide.push(w.wide > -9.0)
+        thin.push(w.low < least(median(lows) - 9.0, -14.0) && w.high < least(median(highs) - 6.0, -16.0))
+        wet.push(w.fall < 13.0)
+    }
+    let a = stretches(words, lines, wide)
+    if a.len() > 0 { o.push("Doubled or spread left and right (`wide` in record.txt does this):\n$a") }
+    let b = stretches(words, lines, thin)
+    if b.len() > 0 { o.push("As if through a telephone, lows and highs cut away (he has no such effect yet):\n$b") }
+    let c = stretches(words, lines, wet)
+    if c.len() > 0 { o.push("Echo or reverb rings on after the words (`echo`, `plate` or `hall` in record.txt):\n$c") }
+    o
+}
+
+/// Everything worth a second look, in order of time.
+priv fn doubts_text(words: Vec<Heard>, tune: Tuned, down: i64, worn: Vec<Worn>) -> (str, u64, u64) {
+    let o = "% What `vavrik read` was not sure of. Times are in the music. Listen there first; this file is only for you.\n"
+    let times: u64 = 0
+    let pitches: u64 = 0
+    for i in 0..words.len() {
+        let w: view Heard = words[i]
+        let name = if w.label.len() > 0 { w.label.clone() } else { w.text.clone() }
+        let why = ""
+        if w.apart > APART {
+            why.push("  time may be off by ${fixed(w.apart, 2)}")
+            times += 1
+        }
+        // Where everything is doubled an octave away, the other octave is no news.
+        if tune.lead[i] < UNSURE && !(tune.doubled && (tune.notes[i] - tune.second[i]) % 12 == 0) {
+            why.push("  ${pitch_name((tune.notes[i] - down).to_f64())}, or perhaps ${pitch_name((tune.second[i] - down).to_f64())}")
+            pitches += 1
+        }
+        if w.guess.len() > 0 { why.push("  its sounds are a guess: ${w.guess}") }
+        if why.len() > 0 { o.push("${clock(w.a)} $name$why\n") }
+    }
+    if tune.doubled { o.push("\nA second voice sings along an octave away nearly all the time, so whole passages may be an octave off.\n") }
+    let e = effects_text(words, worn)
+    if e.len() > 0 { o.push("\nEffects on the singer's voice. Nothing of them was copied:\n$e") }
+    (o, times, pitches)
+}
+
+/// A note this little ahead of the next best one is doubtful, and so is a time the listens place this many seconds apart.
+priv const UNSURE: f64 = 0.25
+priv const APART: f64 = 0.03
+
+/// How his finished record is mixed until someone decides otherwise: big verses wider and with a third.
+priv fn record_text(bpm: f64, power: Vec<f64>) -> str {
+    let o = "% How the record is mixed: levels in dB over the music, the rest as shares.\nbpm ${fixed(bpm, 2)}\nall match 0.12 warm -2 hp 165 air -4 gain 0.6\neach over 7.6 plate 0.08 echo 0.05 body 0.5\n"
+    for v in 1..power.len() { if power[v] > 0.62 { o.push("verse $v over 8.6 wide 0.42 third 0.2 plate 0.1 echo 0.08 body -1.5\n") } }
+    o
+}

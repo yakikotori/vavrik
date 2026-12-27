@@ -3,7 +3,7 @@ namespace vavrik
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let a = std.os.args()
-        if a.is_empty() || !among(AGENT, a[0]) { return wrong_usage("guide | show | do | undo | hear | check | song | record | new | set | measure | band") }
+        if a.is_empty() || !among(AGENT, a[0]) { return wrong_usage("guide | show | do | undo | hear | check | song | record | new | read | set | measure | band") }
         agent(a)
     }
 }

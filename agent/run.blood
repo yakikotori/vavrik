@@ -2,7 +2,7 @@ namespace vavrik
 
 // The agent's commands. Each prints what matters and returns 0 done, 1 refused or problems, 2 wrong usage.
 
-priv const AGENT: str = "|guide|show|do|undo|hear|check|song|record|new|set|measure|band|"
+priv const AGENT: str = "|guide|show|do|undo|hear|check|song|record|new|read|set|measure|band|"
 
 priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(s) catch { _ => {} } }
 
@@ -121,7 +121,11 @@ priv fn carry_out(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.
             new_song(a[1], if n == 3 { a[2] } else { "" })?
             say("made ${a[1]}, empty. Next: vavrik do ${a[1]} \"note 1 A2 0.4 la\"\n")
         }
-        _ => return wrong_usage("guide | show | do | undo | hear | check | song | record | new | set | measure | band")
+        "read" => {
+            if n != 5 { return wrong_usage("read SONG SINGER.wav MUSIC.wav LYRICS.txt") }
+            say(read_song(a[1], a[2], a[3], a[4])?)
+        }
+        _ => return wrong_usage("guide | show | do | undo | hear | check | song | record | new | read | set | measure | band")
     }
     0
 }

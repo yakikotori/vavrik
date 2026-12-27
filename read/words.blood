@@ -1,0 +1,689 @@
+namespace vavrik
+
+// Finds when each syllable of a lyric is sung. What the sounds are like he knows from singing the same
+// lines himself; then he listens again, each time a little more used to the other singer.
+
+/// One syllable of the lyrics, and later when it was sung.
+pub struct Heard {
+    /// As it goes into the score: kana, or sounds.
+    text: str,
+    /// How it is spelled, if that is not the same.
+    label: str,
+    sounds: Vec<str>,
+    /// Another vowel it may turn out to be, as う after お, with its spelling.
+    or: str = "", or_text: str = "",
+    line: u64, verse: u64,
+    /// First of its word.
+    starts: bool,
+    /// Seconds: where its consonants begin, where its vowel begins, and its end.
+    on: f64 = 0.0, a: f64 = 0.0, b: f64 = 0.0,
+    /// How much better its vowel fits there than the other vowels do. Below 0 is doubtful.
+    sure: f64 = 0.0,
+    /// How far apart the answers of several listens lie, seconds.
+    apart: f64 = 0.0,
+    guess: str = ""
+}
+
+/// Cuts kana into what is sung on one note each: small vowels, っ and ー stay with the one before.
+priv fn sung_kana(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in glyphs(s) {
+        if out.len() > 0 && "ゃゅょぁぃぅぇぉャュョァィゥェォーっッ".contains(g) { out[out.len() - 1].push(g) } else { out.push(g.clone()) }
+    }
+    out
+}
+
+/// The lyrics as syllables. A line of text is a phrase and an empty line begins a verse.
+priv fn read_lyrics(text: str) -> Vec<Heard> fails { Unreadable } {
+    let out: Vec<Heard> = []
+    let nth: u64 = 0
+    let line: u64 = 0
+    let verse: u64 = 1
+    let gap = false
+    for raw in text.lines() {
+        nth += 1
+        let clean = ""
+        for g in glyphs(std.text.split(raw.replace("\u{FEFF}", ""), "%")[0]) { clean.push(if among("|,|.|!|?|\"|(|)|-|:|;|~|\u{2014}|\u{2026}|\u{3000}|、|。|！|？|「|」|『|』|・|〜|～|♪|", g) { " " } else { g.clone() }) }
+        let tokens = std.text.split_whitespace(clean)
+        if tokens.is_empty() {
+            gap = out.len() > 0
+            continue
+        }
+        if gap { verse += 1 }
+        gap = false
+        let before = out.len()
+        for t in tokens {
+            let lang = script(t)
+            if lang.len() > 0 {
+                let first = true
+                let word = spoken(lang, t)
+                if word.is_empty() { fail typo("line $nth of the lyrics: he cannot read `$t`") }
+                for x in word {
+                    out.push(Heard { text: x.sounds.clone(), label: x.label.clone(), sounds: owned_words(x.sounds), line, verse, starts: first, guess: x.guess.clone() })
+                    first = false
+                }
+                continue
+            }
+            let last = ""
+            let first = true
+            for q in sung_kana(t) {
+                for c in q.chars() { if is_kanji(c + 0) { fail typo("line $nth of the lyrics: ${std.text.from_scalar(c + 0)} is kanji. Write every word as it is sung, in kana") } }
+                let sounds: Vec<str> = []
+                if is_kana(q) { if read_kana(q) is .Some(k) { sounds = k } }
+                if sounds.is_empty() { fail typo("line $nth of the lyrics: he cannot read `$q`. Use kana, English or Russian words") }
+                let h = Heard { text: q.clone(), label: "", sounds, line, verse, starts: first }
+                if (q == "う" || q == "ウ") && last == "o_" {
+                    h.or = "o_"
+                    h.or_text = "お"
+                }
+                if (q == "い" || q == "イ") && last == "e_" {
+                    h.or = "e_"
+                    h.or_text = "え"
+                }
+                last = ""
+                for s in h.sounds { if s.ends_with("_") && among("|a_|i_|u_|e_|o_|", s) { last = s.clone() } }
+                out.push(move h)
+                first = false
+            }
+        }
+        if out.len() > before { line += 1 }
+    }
+    if out.is_empty() { fail typo("the lyrics are empty") }
+    out
+}
+
+priv fn owned_words(s: str) -> Vec<str> {
+    let o: Vec<str> = []
+    for w in std.text.split_whitespace(s) { o.push(w.clone()) }
+    o
+}
+
+// What sounds are like
+
+/// How many moments of a sound it takes to trust its own spread over that of all sounds.
+priv const PRIOR: f64 = 30.0
+/// What speaks for the start of a syllable: a change of sound, a voice coming up, a jump in pitch.
+priv const E_TURN: f64 = 4.0
+priv const E_SWELL: f64 = 10.0
+priv const E_JUMP: f64 = 4.0
+/// What a vowel costs where there is hardly any sound, each moment.
+priv const FULL: f64 = 1.5
+/// How much less a fading tail counts as silence than real quiet does.
+priv const TAIL: f64 = 6.0
+/// How often he listens again after getting used to the singer, and how much he takes on each time.
+priv const ROUNDS: u64 = 3
+priv const BLEND: f64 = 0.5
+/// How much usual lengths count, and how much the sound of each moment does.
+priv const TIGHT: f64 = 7.0
+priv const SIDE: f64 = 0.13
+
+/// Average and spread of a sound's traits.
+pub struct Likeness { mean: [f64; 28], var: [f64; 28] }
+
+/// How far a moment is from it.
+@inline
+pub fn Likeness.far(y: Likeness, c: Colour, t: u64) -> f64 {
+    let v = 0.0
+    for k in 0..TRAITS {
+        let d = c.at(t, k) - y.mean[k]
+        v += d * d / y.var[k]
+    }
+    v
+}
+
+pub struct Tally { n: f64, sum: [f64; 28], sq: [f64; 28] }
+
+pub fn Tally.new() -> Tally { Tally { n: 0.0, sum: [0.0; 28], sq: [0.0; 28] } }
+
+pub fn Tally.add(mut y: Tally, c: Colour, from: u64, to: u64) {
+    for t in from..std.num.min(to, c.n) {
+        y.n += 1.0
+        for k in 0..TRAITS {
+            let v = c.at(t, k)
+            y.sum[k] += v
+            y.sq[k] += v * v
+        }
+    }
+}
+
+/// Leans on how much sounds vary in general when it was heard only briefly.
+pub fn Tally.likeness(y: Tally, all: Tally) -> Likeness {
+    let o = Likeness { mean: [0.0; 28], var: [0.0; 28] }
+    for k in 0..TRAITS {
+        let wide = all.sq[k] / most(all.n, 1.0) - std.f64.pow(all.sum[k] / most(all.n, 1.0), 2.0)
+        o.mean[k] = y.sum[k] / most(y.n, 1.0)
+        let own = most(y.sq[k] / most(y.n, 1.0) - o.mean[k] * o.mean[k], 0.0)
+        o.var[k] = most((own * y.n + 0.6 * PRIOR * wide) / (y.n + PRIOR), 0.0001)
+    }
+    o
+}
+
+/// Every sound the lyrics need, by name; hard stops and gliding vowels count as two, `0` and `1`. The first is silence.
+pub struct Ear { names: Vec<str>, like: Vec<Likeness>, tail: Likeness }
+
+priv fn spot_of(names: Vec<str>, name: str) -> u64 {
+    for i in 0..names.len() { if names[i] == name { return i } }
+    names.len()
+}
+
+priv fn in_two(name: str) -> bool {
+    let .Some(p) = find_sound(name) else { return false }
+    is_stop(p.kind) || p.f[0] != p.to[0] || p.f[1] != p.to[1]
+}
+
+priv fn mouths(name: str) -> bool {
+    let .Some(p) = find_sound(name) else { return false }
+    p.kind == Kind.Vowel
+}
+
+/// Usual length of a consonant when sung.
+priv fn usual(name: str) -> f64 {
+    let .Some(p) = find_sound(name) else { return 0.06 }
+    match p.kind {
+        .Fricative | .Affricate => if p.voice > 0.0 { 0.065 } else { 0.085 }
+        .Stop => if p.voice > 0.0 { 0.044 } else { 0.06 }
+        .Nasal => 0.048
+        .Trill => 0.03
+        _ => 0.042
+    }
+}
+
+// Steps through a line
+
+@derive(Copy)
+priv enum Role { Rest, Pause, Before, Voice, After }
+
+@derive(Copy)
+pub struct Step {
+    /// Which sound, and another it may be instead.
+    s: u64, or: u64,
+    part: Role,
+    /// Which syllable it belongs to.
+    own: u64,
+    /// Shortest, usual, and how loosely; seconds.
+    lo: f64, mu: f64, sd: f64
+}
+
+/// The sounds of syllables `from..to` in order, with a possible pause before every word.
+priv fn steps_of(words: Vec<Heard>, names: Vec<str>, from: u64, to: u64, vowel_len: f64) -> Vec<Step> {
+    let o: Vec<Step> = []
+    for i in from..to {
+        let w: view Heard = words[i]
+        if i > from && w.starts { o.push(Step { s: 0, or: 0, part: .Pause, own: i, lo: 0.0, mu: 0.1, sd: 1.2 }) }
+        let sung = false
+        for x in w.sounds {
+            if x == "q_" {
+                o.push(Step { s: 0, or: 0, part: .After, own: i, lo: 0.02, mu: 0.06, sd: 0.7 })
+                continue
+            }
+            let vowel_here = mouths(x) && !sung
+            let part: Role = if vowel_here { .Voice } else if sung { .After } else { .Before }
+            let mu = if vowel_here { vowel_len * (if w.text.contains("ー") { 2.0 } else if x == "AX" || x == "@" || x == "I" { 0.6 } else { 1.0 }) } else { usual(x) }
+            let sd = if vowel_here { 0.62 } else { 0.4 }
+            let lo = if vowel_here { 0.04 } else { 0.015 }
+            if in_two(x) {
+                let a = spot_of(names, "${x}0")
+                let share = if vowel_here { 0.6 } else { 0.55 }
+                o.push(Step { s: a, or: a, part, own: i, lo: lo * 0.7, mu: mu * share, sd: sd + 0.1 })
+                let b = spot_of(names, "${x}1")
+                o.push(Step { s: b, or: b, part: if vowel_here { .After } else { part }, own: i, lo: 0.01, mu: mu * (1.0 - share), sd: sd + 0.1 })
+            } else {
+                let a = spot_of(names, x)
+                o.push(Step { s: a, or: if vowel_here && w.or.len() > 0 { spot_of(names, w.or) } else { a }, part, own: i, lo, mu, sd })
+            }
+            if vowel_here { sung = true }
+        }
+    }
+    o
+}
+
+priv fn names_in(words: Vec<Heard>) -> Vec<str> {
+    let o: Vec<str> = ["Q"]
+    for w in words {
+        let all = w.sounds.clone()
+        if w.or.len() > 0 { all.push(w.or.clone()) }
+        for x in all {
+            if x == "q_" { continue }
+            let parts: Vec<str> = if in_two(x) { ["${x}0", "${x}1"] } else { [x.clone()] }
+            for p in parts { if spot_of(o, p) == o.len() { o.push(p.clone()) } }
+        }
+    }
+    o
+}
+
+/// Loudness of a moment in dB.
+priv fn loud_at(c: Colour, t: u64) -> f64 { c.at(t, 0) / 30.0f64.sqrt() * 4.342945 }
+
+/// Where nothing rises above a murmur for over half a second there are no words, whatever noise is left there.
+priv fn wordless(c: Colour) -> Vec<bool> {
+    let v = Vec.with_capacity<f32>(c.n)
+    for t in 0..c.n { v.push(loud_at(c, t).to_f32()) }
+    let line = percentile(v, 90.0) - 16.0
+    let out: Vec<bool> = Vec.filled(c.n, true)
+    let seen: i64 = -1000
+    for t in 0..c.n {
+        if v[t].to_f64() >= line { seen = t.to_i64() }
+        if t.to_i64() - seen <= 60 { out[t] = false }
+    }
+    seen = 1000000000
+    let t = c.n
+    while t > 0 {
+        t -= 1
+        if v[t].to_f64() >= line { seen = t.to_i64() }
+        if seen - t.to_i64() <= 60 { out[t] = false }
+    }
+    out
+}
+
+/// Two kinds of silence, as shares of the quiet moments: real quiet, and tails of words and echo.
+/// Moments where the file is simply empty say nothing about either.
+priv fn hush(c: Colour, from: f64, to: f64, mut y: Tally) {
+    let v = Vec.with_capacity<f32>(c.n)
+    for t in 0..c.n { v.push(loud_at(c, t).to_f32()) }
+    let top = percentile(v, 90.0)
+    let quiet: Vec<f32> = []
+    for x in v { if x.to_f64() < top - 12.0 && x.to_f64() > -54.0 { quiet.push(x) } }
+    if quiet.len() < 40 { return }
+    let low = percentile(quiet, from)
+    let high = percentile(quiet, to)
+    for t in 0..c.n { if v[t].to_f64() >= low && v[t].to_f64() <= high && v[t].to_f64() > -54.0 { y.add(c, t, t + 1) } }
+}
+
+/// He sings the lines himself, without expression, and listens to that.
+priv fn own_ear(words: Vec<Heard>, names: Vec<str>, singer: Colour, way: Hearing) -> Ear needs { std.tasks.Tasks } fails { Unreadable } {
+    let songs: Vec<str> = []
+    let now = ""
+    let n: u64 = 0
+    let count: u64 = 0
+    let seen: Vec<str> = []
+    let i: u64 = 0
+    while i < words.len() {
+        let j = i
+        let line = ""
+        while j < words.len() && words[j].line == words[i].line {
+            line.push("${words[j].text} ")
+            j += 1
+        }
+        if spot_of(seen, line) == seen.len() && n < 700 {
+            for k in i..j {
+                let p = match count % 4 { 0 => "A2", 1 => "C3", 2 => "E3", _ => "D3" }
+                now.push("$p ${if words[k].text.contains("ー") { "0.36" } else { "0.24" }} ${words[k].text} loud=0.7\n")
+                count += 1
+                n += 1
+            }
+            now.push("R 0.3\n")
+            if count > 28 {
+                songs.push("tempo 60\n$now")
+                now = ""
+                count = 0
+            }
+        }
+        seen.push(line)
+        i = j
+    }
+    if count > 0 { songs.push("tempo 60\n$now") }
+    let voice = Voice { scale: 17.5 / way.throat, studio: 1.0, life: 1.0, flesh: 1.0, flow: 1.0, clear: way.clear, alive: 0.0, ..find_voice("m") ?? tiny() }
+    for s in songs { let _ = parse_score(s)? }
+    let takes = std.tasks.par_map(songs) { s =>
+        let none = Take { sound: [], marks: [] }
+        let song = parse_score(s) catch { _ => return none }
+        sing(song, voice)
+    }
+    let tallies: Vec<Tally> = []
+    for _ in names { tallies.push(Tally.new()) }
+    let all = Tally.new()
+    for t in takes {
+        let mono = Vec.with_capacity<f32>(t.sound.len())
+        for p in t.sound { mono.push(((p.l + p.r) / 2.0).to_f32()) }
+        let c = colour_of(thirded(mono))
+        for m in t.marks { tally_sound(mut tallies, names, c, m.name, m.t0, m.t1) }
+        all.add(c, 0, c.n)
+    }
+    hush(singer, 0.0, 55.0, mut tallies[0])
+    let tail = Tally.new()
+    hush(singer, 45.0, 100.0, mut tail)
+    let like: Vec<Likeness> = []
+    for y in tallies {
+        like.push((if y.n > 0.0 { y } else { all }).likeness(all))
+    }
+    Ear { names: names.clone(), like, tail: (if tail.n > 0.0 { tail } else { all }).likeness(all) }
+}
+
+/// A stretch of seconds as moments, never empty.
+priv fn moments(a: f64, b: f64) -> (u64, u64) {
+    let from = (most(a, 0.0) * WORD_RATE).round().to_u64()
+    (from, std.num.max((most(b, 0.0) * WORD_RATE).round().to_u64(), from + 1))
+}
+
+priv fn tally_sound(mut to: Vec<Tally>, names: Vec<str>, c: Colour, name: str, t0: f64, t1: f64) {
+    let k = spot_of(names, name)
+    if k < names.len() {
+        let (a, b) = moments(lerp(t0, t1, 0.15), lerp(t0, t1, 0.85))
+        to[k].add(c, a, b)
+        return
+    }
+    let h = spot_of(names, "${name}0")
+    if h >= names.len() { return }
+    let m = lerp(t0, t1, if mouths(name) { 0.6 } else { 0.55 })
+    let (a, b) = moments(t0, m)
+    to[h].add(c, a, b)
+    let (d, e) = moments(m, t1)
+    to[h + 1].add(c, d, e)
+}
+
+/// How well every moment fits every sound: one row per sound, summed up from the start, so any stretch is one subtraction.
+pub struct Fit {
+    n: u64, sums: Vec<Vec<f64>>,
+    /// How much every moment sounds like the start of a syllable.
+    starts: Vec<f64>
+}
+
+@inline
+pub fn Fit.of(f: Fit, s: u64, a: u64, b: u64) -> f64 { f.sums[s][b] - f.sums[s][a] }
+
+/// Syllables start where the sound changes, the pitch jumps or the voice swells.
+priv fn starts_of(c: Colour, line: Vec<f64>) -> Vec<f64> {
+    let wide: [f64; 14] = [0.0; 14]
+    let top: Vec<f32> = []
+    for t in 0..c.n { top.push(loud_at(c, t).to_f32()) }
+    let level = percentile(top, 90.0)
+    let count: f64 = 1.0
+    for t in 0..c.n { if top[t].to_f64() > level - 14.0 {
+        count += 1.0
+        for k in 0..14u64 { wide[k] += c.at(t, k) * c.at(t, k) }
+    } }
+    let out: Vec<f64> = Vec.filled(c.n, 0.0)
+    for t in 7..c.n - std.num.min(c.n, 8) {
+        let turn = 0.0
+        for k in 1..14u64 {
+            let d = 0.0
+            for j in 0..6u64 { d += c.at(t + 1 + j, k) - c.at(t - 1 - j, k) }
+            turn += d * d / 36.0 / (wide[k] / count + 0.0001)
+        }
+        let swell = 0.0
+        for j in 0..6u64 { swell += top[t + 1 + j].to_f64() - top[t - 1 - j].to_f64() }
+        let a = std.num.min((t - 5) / 2, line.len() - 1)
+        let b = std.num.min((t + 7) / 2, line.len() - 1)
+        let jump = least((line[b] - line[a]).abs(), 3.0)
+        out[t] = E_TURN * least((turn / 13.0).sqrt(), 1.5) + E_SWELL * clamp(swell / 6.0 / 8.0, -1.0, 1.0) + E_JUMP * jump / 3.0
+    }
+    // Only a moment that stands out from those beside it counts.
+    let sharp: Vec<f64> = Vec.filled(c.n, 0.0)
+    for t in 12..c.n - std.num.min(c.n, 13) {
+        let sum = 0.0
+        for j in t - 12..t + 13 { sum += out[j] }
+        sharp[t] = out[t] - sum / 25.0
+    }
+    sharp
+}
+
+priv fn fit_of(ear: Ear, c: Colour, starts: Vec<f64>) -> Fit needs { std.tasks.Tasks } {
+    let none = wordless(c)
+    let level = Vec.with_capacity<f32>(c.n)
+    for t in 0..c.n { level.push(loud_at(c, t).to_f32()) }
+    let top = percentile(level, 90.0)
+    let ids: Vec<u64> = []
+    for k in 0..ear.like.len() { ids.push(k) }
+    let sums = std.tasks.par_map(ids) { id =>
+        let y: view Likeness = ear.like[id]
+let name: view str = ear.names[id]
+        let sung = mouths(name) || (id > 0 && mouths(name[0..name.len() - 1].clone()))
+        let o = Vec.with_capacity<f64>(c.n + 1)
+        let base = 0.0
+        let tail_base = 0.0
+        for k in 0..TRAITS {
+            base += y.var[k].ln()
+            tail_base += ear.tail.var[k].ln()
+        }
+        let sum = 0.0
+        o.push(0.0)
+        for t in 0..c.n {
+            let v = base + y.far(c, t)
+            if id == 0 { v = least(v, tail_base + TAIL + ear.tail.far(c, t)) }
+            // No word is sung in silence, and least of all a vowel.
+            let cost = SIDE * v
+            if id == 0 { if none[t] { cost = 0.0 } } else if none[t] { cost += 4.0 } else if sung { cost += FULL * clamp((top - 13.0 - level[t].to_f64()) / 8.0, 0.0, 1.0) }
+            sum -= cost
+            o.push(sum)
+        }
+        o
+    }
+    Fit { n: c.n, sums, starts: starts.clone() }
+}
+
+/// Seconds of a whole line of the lyrics, roughly.
+@derive(Copy)
+pub struct Stretch { a: f64, b: f64 }
+
+/// One pass over the whole song in steps of 20 ms.
+priv fn rough(fit: Fit, words: Vec<Heard>, names: Vec<str>, lines: Vec<(u64, u64)>, len: f64) -> Vec<Stretch> {
+    let all: Vec<Step> = []
+    let line_of: Vec<u64> = []
+    // Between lines he may rest for as long as he likes.
+    let between = Step { s: 0, or: 0, part: .Rest, own: 0, lo: 0.0, mu: 1.0, sd: 1.0 }
+    all.push(between)
+    line_of.push(lines.len())
+    for k in 0..lines.len() {
+        for s in steps_of(words, names, lines[k].0, lines[k].1, len) {
+            all.push(s)
+            line_of.push(k)
+        }
+        all.push(between)
+        line_of.push(lines.len())
+    }
+    let at = placed(fit, all, 0, fit.n, 4)
+    let out: Vec<Stretch> = Vec.filled(lines.len(), Stretch { a: -1.0, b: -1.0 })
+    for i in 0..all.len() {
+        let k = line_of[i]
+        if k == lines.len() || all[i].part is .Pause { continue }
+        if out[k].a < 0.0 { out[k].a = at[i].0.to_f64() / WORD_RATE }
+        out[k].b = at[i].1.to_f64() / WORD_RATE
+    }
+    out
+}
+
+/// Where every step lies best between the moments `from` and `to`, in jumps of `unit` moments.
+priv fn placed(fit: Fit, steps: Vec<Step>, from: u64, to: u64, unit: u64) -> Vec<(u64, u64)> {
+    let n = (to - from) / unit
+    let rate = WORD_RATE / unit.to_f64()
+    let none = -1000000000000.0
+    let best: Vec<f64> = Vec.filled(n + 1, none)
+    best[0] = 0.0
+    let back: Vec<Vec<u16>> = []
+    for s in steps {
+        let next: Vec<f64> = Vec.filled(n + 1, none)
+        let how: Vec<u16> = Vec.filled(n + 1, 0)
+        let line = Vec.with_capacity<f64>(n + 1)
+        if s.or == s.s { for t in 0..n + 1 { line.push(fit.of(s.s, from, from + t * unit)) } } else {
+            let sum = 0.0
+            line.push(0.0)
+            for t in 0..n {
+                sum += most(fit.of(s.s, from + t * unit, from + (t + 1) * unit), fit.of(s.or, from + t * unit, from + (t + 1) * unit))
+                line.push(sum)
+            }
+        }
+        if s.part is .Rest {
+            let top = none
+            let since: u64 = 0
+            for e in 0..n + 1 {
+                if best[e] - line[e] > top {
+                    top = best[e] - line[e]
+                    since = e
+                }
+                next[e] = top + line[e]
+                how[e] = (e - since).to_u16()
+            }
+        } else {
+            let far = std.num.min(n, ((match s.part { .Pause => 3.0, .Voice => 4.0, _ => 0.45 }) * rate).to_u64())
+            if unit > 1 { far = std.num.min(far, (1.6 * rate).to_u64()) }
+            let near = (s.lo * rate).round().to_u64()
+            for t in 0..n + 1 { best[t] -= line[t] }
+            if s.part is .Voice { for t in 0..n {
+                let at = from + t * unit
+                let v = fit.starts[at]
+                for j in 1..unit { if at + j < fit.n { v = most(v, fit.starts[at + j]) } }
+                best[t] += v
+            } }
+            for d in near..far + 1 {
+                let x = (most(d.to_f64() / rate, 0.004) / s.mu).ln() / s.sd
+                let c = 0.0 - TIGHT * x * x
+                if s.s == 0 { c = most(c, -4.0) }
+                if near == 0 { c = if d == 0 { 0.0 } else { c - 1.0 } }
+                for t in 0..n + 1 - d {
+                    let v = best[t] + c
+                    if v > next[t + d] {
+                        next[t + d] = v
+                        how[t + d] = d.to_u16()
+                    }
+                }
+            }
+            for e in 0..n + 1 { next[e] += line[e] }
+        }
+        best = next
+        back.push(how)
+    }
+    let out: Vec<(u64, u64)> = Vec.filled(steps.len(), (from, from))
+    let e = n
+    let k = steps.len()
+    while k > 0 {
+        k -= 1
+        let d = back[k][e].to_u64()
+        out[k] = (from + (e - d) * unit, from + e * unit)
+        e -= d
+    }
+    out
+}
+
+/// Every line of the lyrics: first syllable and the one after the last.
+priv fn lines_of(words: Vec<Heard>) -> Vec<(u64, u64)> {
+    let o: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for i in 1..words.len() + 1 {
+        if i == words.len() || words[i].line != words[from].line {
+            o.push((from, i))
+            from = i
+        }
+    }
+    o
+}
+
+/// One of several slightly different pairs of ears.
+@derive(Copy)
+pub struct Hearing { throat: f64, clear: f64 }
+
+/// Listens several times, each time from a different first impression, and believes the middle answer.
+/// Where the answers lie far apart nobody can be sure.
+priv fn time_words(mut words: Vec<Heard>, c: Colour, line: Vec<f64>, rounds: u64) needs { std.tasks.Tasks } fails { Unreadable } {
+    let tries: Vec<Vec<Heard>> = []
+    for way in [Hearing { throat: 14.8, clear: 1.0 }, Hearing { throat: 14.8, clear: 0.0 }, Hearing { throat: 13.5, clear: 1.0 }] {
+        let one = words.clone()
+        listen_once(mut one, c, line, rounds, way)?
+        tries.push(move one)
+    }
+    for i in 0..words.len() {
+        let on: Vec<f64> = []
+        let a: Vec<f64> = []
+        let b: Vec<f64> = []
+        let sure: Vec<f64> = []
+        for t in tries {
+            on.push(t[i].on)
+            a.push(t[i].a)
+            b.push(t[i].b)
+            sure.push(t[i].sure)
+        }
+        words[i].on = median(on)
+        words[i].a = median(a)
+        words[i].b = median(b)
+        words[i].sure = median(sure)
+        words[i].apart = 0.0
+        for x in a { words[i].apart = most(words[i].apart, (x - words[i].a).abs()) }
+        let other: u64 = 0
+        for t in tries { if t[i].text != words[i].text { other += 1 } }
+        if 2 * other > tries.len() { words[i].text = words[i].or_text.clone() }
+    }
+    tidy(mut words)
+}
+
+/// Times the words. `rounds` is how often he listens again after getting used to the singer.
+priv fn listen_once(mut words: Vec<Heard>, c: Colour, line: Vec<f64>, rounds: u64, way: Hearing) needs { std.tasks.Tasks } fails { Unreadable } {
+    let names = names_in(words)
+    let ear = own_ear(words, names, c, way)?
+    let lines = lines_of(words)
+    let starts = starts_of(c, line)
+    let len = 0.15
+    for round in 0..rounds + 1 {
+        let fit = fit_of(ear, c, starts)
+        let where_ = rough(fit, words, names, lines, len)
+        let sum = 0.0
+        for s in where_ { sum += s.b - s.a }
+        len = clamp(0.62 * sum / words.len().to_f64(), 0.08, 0.3)
+        let ids: Vec<u64> = []
+        for k in 0..lines.len() { ids.push(k) }
+        let edge = Step { s: 0, or: 0, part: .Pause, own: 0, lo: 0.0, mu: 0.2, sd: 2.0 }
+        let frozen: Vec<Heard> = words.clone()
+        let found = std.tasks.par_map(ids) { k =>
+            let steps: Vec<Step> = [edge]
+            for s in steps_of(frozen, names, lines[k].0, lines[k].1, len) { steps.push(s) }
+            steps.push(edge)
+            let a = most(where_[k].a - 0.3, if k > 0 { most(where_[k - 1].b - 0.12, 0.0) } else { 0.0 })
+            let b = least(where_[k].b + 0.5, if k + 1 < where_.len() { where_[k + 1].a + 0.04 } else { fit.n.to_f64() / WORD_RATE })
+            let from = (a * WORD_RATE).to_u64()
+            let to = std.num.min(std.num.max((b * WORD_RATE).to_u64(), from + steps.len() * 5), fit.n)
+            (steps, placed(fit, steps, std.num.min(from, to), to, 1))
+        }
+        let tallies: Vec<Tally> = []
+        for _ in names { tallies.push(Tally.new()) }
+        let all = Tally.new()
+        for f in found {
+            let fresh: Vec<bool> = Vec.filled(words.len(), true)
+            for i in 0..f.0.len() {
+                let s = f.0[i]
+                if s.part is .Pause | .Rest { continue }
+                let (a, b) = f.1[i]
+                let start = a.to_f64() / WORD_RATE
+                if fresh[s.own] {
+                    words[s.own].on = start
+                    fresh[s.own] = false
+                }
+                if s.part is .Voice {
+                    words[s.own].a = start
+                    let own = most(fit.of(s.s, a, b), fit.of(s.or, a, b)) / most((b - a).to_f64(), 1.0)
+                    let rest = -1000000.0
+                    for k in 1..names.len() { if k != s.s && k != s.or && (mouths(names[k]) || names[k].ends_with("0") && mouths(names[k][0..names[k].len() - 1].clone())) { rest = most(rest, fit.of(k, a, b) / most((b - a).to_f64(), 1.0)) } }
+                    words[s.own].sure = own - rest
+                }
+                if s.s != 0 { words[s.own].b = b.to_f64() / WORD_RATE }
+                if round < rounds && b > a {
+                    let k = if s.or != s.s && fit.of(s.or, a, b) > fit.of(s.s, a, b) { s.or } else { s.s }
+                    let trim = (b - a) / 7
+                    tallies[k].add(c, a + trim, b - trim)
+                    all.add(c, a, b)
+                }
+                if round == rounds && s.or != s.s && fit.of(s.or, a, b) > fit.of(s.s, a, b) { words[s.own].text = words[s.own].or_text.clone() }
+            }
+        }
+        if round < rounds {
+            hush(c, 0.0, 55.0, mut tallies[0])
+            for k in 0..names.len() {
+                if tallies[k].n < 4.0 { continue }
+                let new = tallies[k].likeness(all)
+                for j in 0..TRAITS {
+                    ear.like[k].mean[j] = lerp(ear.like[k].mean[j], new.mean[j], BLEND)
+                    ear.like[k].var[j] = lerp(ear.like[k].var[j], new.var[j], BLEND)
+                }
+            }
+        }
+    }
+    tidy(mut words)
+}
+
+/// Lines may not run into each other, and a gap no longer than the next consonant is no gap.
+priv fn tidy(mut words: Vec<Heard>) {
+    for i in 1..words.len() {
+        if words[i].a < words[i - 1].a + 0.04 { words[i].a = words[i - 1].a + 0.04 }
+        words[i].b = most(words[i].b, words[i].a + 0.03)
+        let gap = words[i].a - words[i - 1].b
+        let soft = 0.045 + most(words[i].a - words[i].on, 0.0)
+        if gap < soft { words[i - 1].b = words[i].a }
+    }
+}
