@@ -1,0 +1,198 @@
+namespace vavrik
+
+// The song folder: opening it, saving it, and getting it sung.
+
+/// What a file of the song holds right now.
+pub struct Disk {
+    score: str, curve_text: str, curve: Vec<Point>,
+    /// The line each entry stands on.
+    lines: Map<u64, i64>
+}
+
+pub struct Home {
+    dir: str, mix: str, disks: Vec<Disk>,
+    /// This session has made its backup.
+    kept: bool,
+    /// Where second 0 of the lead falls in the recording.
+    offset: f64,
+    backing: str,
+    next_id: u64
+}
+
+/// The song after an edit, not yet written anywhere.
+pub struct Draft { mix: str, scores: Vec<str>, curves: Vec<str>, placed: Vec<Vec<i64>> }
+
+/// Refuses names that would lead out of the song folder.
+priv fn plain_name(s: str) -> str fails { Unreadable } {
+    if s.is_empty() || s.contains("/") || s.contains("\\") || s.contains(":") || s == "." || s == ".." { fail Unreadable { why: "$s is outside the song folder, so it will not be touched" } }
+    s.clone()
+}
+
+priv fn text_in(dir: str, name: str) -> str needs { std.sys.Fs } fails { Unreadable } {
+    std.sys.Fs.read_text("$dir/$name") catch { _ => fail Unreadable { why: "Cannot read $name" } }
+}
+
+priv fn read_disk(dir: str, name: str) -> Disk needs { std.sys.Fs } fails { Unreadable } {
+    let score = text_in(dir, "$name.txt")?
+    let there = std.sys.Fs.exists("$dir/$name.curve") catch { _ => false }
+    let curve_text = if there { text_in(dir, "$name.curve")? } else { "" }
+    Disk { score, curve: read_curve(curve_text)?, curve_text, lines: Map.new() }
+}
+
+priv fn open_song(dir: str) -> (Home, Tune) needs { std.sys.Fs } fails { Unreadable } {
+    let mix = text_in(dir, "mix.txt")?
+    let m = parse_mix(mix)?
+    let backing = if m.backing.is_empty() { "" } else { plain_name(m.backing)? }
+    let home = Home { dir: dir.clone(), mix, disks: [], kept: false, offset: m.offset, backing, next_id: 1 }
+    let tune = Tune { rev: 0, backed: m.backing.len() > 0, backing: to_db(m.backing_gain), round: m.round ?? 0.0, pages: [] }
+    for t in m.tracks {
+        let disk = read_disk(dir, plain_name(t.name)?)?
+        let sheet = read_sheet(disk.score)
+        let p = Page { name: t.name.clone(), start: sheet.start + t.late, beat: sheet.beat, late: t.late, gain: to_db(t.gain), pan: t.pan, entries: [], curve: [] }
+        for k in 0..sheet.entries.len() {
+            if sheet.entries[k].what is .Rest { len: _ } { continue }
+            let e = sheet.entries[k].clone()
+            e.id = home.next_id
+            home.next_id += 1
+            e.at += t.late
+            if e.what is .Note(n) {
+                let x = n.clone()
+                x.label = if sheet.fed[k] >= 0 { sheet.fed_label[k].clone() } else { remembered(x) }
+                look(mut x)
+                e.what = .Note(x)
+            }
+            disk.lines.insert(e.id, k.to_i64())
+            p.entries.push(e)
+        }
+        for c in disk.curve { p.curve.push(Point { t: c.t + t.late, v: c.v }) }
+        home.disks.push(disk)
+        tune.pages.push(p)
+    }
+    (home, tune)
+}
+
+priv fn to_db(gain: f64) -> f64 { (20.0 * gain.log10() * 1000.0).round() / 1000.0 }
+
+priv fn draft_of(home: Home, tune: Tune) -> Draft {
+    let d = Draft { mix: if tune.backed { remix(home.mix, "", tune.backing, 0.0) } else { home.mix.clone() }, scores: [], curves: [], placed: [] }
+    d.mix = with_round(d.mix, tune.round)
+    for i in 0..tune.pages.len() {
+        let late = tune.pages[i].late
+        d.mix = remix(d.mix, tune.pages[i].name, tune.pages[i].gain, tune.pages[i].pan)
+        let entries = tune.pages[i].entries.clone()
+        let lines: Vec<i64> = []
+        for k in 0..entries.len() {
+            entries[k].at -= late
+            lines.push(home.disks[i].lines.get_cloned(entries[k].id) ?? -1)
+        }
+        let (score, placed) = write_sheet(home.disks[i].score, entries, lines)
+        let curve: Vec<Point> = []
+        for c in tune.pages[i].curve { curve.push(Point { t: c.t - late, v: c.v }) }
+        d.scores.push(score)
+        d.placed.push(placed)
+        d.curves.push(bend(home.disks[i].curve_text, home.disks[i].curve, curve))
+    }
+    d
+}
+
+/// Rewrites the `round` line only when it says something else.
+priv fn with_round(mix: str, round: f64) -> str {
+    let was = 0.0
+    let o = ""
+    for l in mix.lines() {
+        let w = words_of(l)
+        if w.len() == 2 && w[0] == "round" { was = some_number(w[1]) ?? 0.0 } else { o.push("$l\n") }
+    }
+    if (was - round).abs() < 0.004 { return mix.clone() }
+    if round > 0.004 { o.push("round ${fixed(round, 2)}\n") }
+    o
+}
+
+/// Writes only the files that changed, after keeping the old ones once per session.
+priv fn save_song(mut home: Home, tune: Tune) needs { std.sys.Fs, std.sys.Clock } fails { Unreadable } {
+    let dir = home.dir.clone()
+    if text_in(dir, "mix.txt")? != home.mix { fail changed_elsewhere("mix.txt") }
+    for i in 0..tune.pages.len() {
+        let now = read_disk(dir, tune.pages[i].name)?
+        if now.score != home.disks[i].score || now.curve_text != home.disks[i].curve_text { fail changed_elsewhere("${tune.pages[i].name}.txt") }
+    }
+    let d = draft_of(home, tune)
+    let todo: Vec<(str, str)> = []
+    if d.mix != home.mix { todo.push(("mix.txt", d.mix.clone())) }
+    for i in 0..tune.pages.len() {
+        if d.scores[i] != home.disks[i].score { todo.push(("${tune.pages[i].name}.txt", d.scores[i].clone())) }
+        if d.curves[i] != home.disks[i].curve_text { todo.push(("${tune.pages[i].name}.curve", d.curves[i].clone())) }
+    }
+    if todo.len() > 0 && !home.kept {
+        try { keep_old(dir)? } catch { _ => fail Unreadable { why: "Nothing was saved, because the backup failed." } }
+        home.kept = true
+    }
+    for (name, text) in todo { std.sys.Fs.write_atomic("$dir/$name", text) catch { _ => fail Unreadable { why: "Could not save $name." } } }
+    home.mix = d.mix.clone()
+    for i in 0..tune.pages.len() {
+        let lines: Map<u64, i64> = Map.new()
+        for k in 0..tune.pages[i].entries.len() { lines.insert(tune.pages[i].entries[k].id, d.placed[i][k]) }
+        home.disks[i] = Disk { score: d.scores[i].clone(), curve: read_curve(d.curves[i])?, curve_text: d.curves[i].clone(), lines }
+    }
+}
+
+priv fn changed_elsewhere(name: str) -> Unreadable {
+    Unreadable { why: "$name was changed by something else since you opened the song. Open it again to get that version; your edits here are not in it." }
+}
+
+priv fn keep_old(dir: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let name = "$dir/history/${std.time.format_civil(std.time.at_offset(std.sys.Clock.wall(), 0), "%Y-%m-%d_%H-%M-%S")}"
+    let to = name.clone()
+    let again: u64 = 1
+    while std.sys.Fs.exists(to)? {
+        again += 1
+        to = "$name-${if again < 10 { "0" } else { "" }}$again"
+    }
+    std.sys.Fs.make_dir_all(to)?
+    for f in std.sys.Fs.list(dir)? { if f.name.ends_with(".txt") || f.name.ends_with(".curve") { let _ = std.sys.Fs.copy_file("$dir/${f.name}", "$to/${f.name}")? } }
+}
+
+/// Puts what lies between two moments into a folder of its own. Returns the moment its sound begins.
+priv fn write_bit(home: Home, tune: Tune, from: f64, to: f64, dir: str) -> (f64, f64) needs { std.sys.Fs } fails { Unreadable, std.sys.IoError } {
+    let d = draft_of(home, tune)
+    let m = parse_mix(d.mix)?
+    let first = read_sheet(d.scores[0])
+    let bar = 2.0 * first.beat
+    let latest = 0.0
+    for t in m.tracks { latest = most(latest, t.late) }
+    let zero = most(floor((from - latest - first.start) / bar) * bar, 0.0)
+    std.sys.Fs.make_dir_all(dir)?
+    let used: Vec<str> = []
+    for i in 0..tune.pages.len() {
+        let late = tune.pages[i].late
+        let name = tune.pages[i].name.clone()
+        if cut_piece(d.scores[i], read_curve(d.curves[i])?, zero, from - late, to - late) is .Some(p) {
+            std.sys.write_text("$dir/$name.txt", p.score)?
+            if p.curve.len() > 0 { std.sys.write_text("$dir/$name.curve", curve_text(p.curve))? }
+            used.push(name)
+        }
+    }
+    if used.is_empty() { fail Unreadable { why: "There is nothing to sing here." } }
+    let len = to - zero + 0.9
+    let shift = zero + home.offset
+    let mix = "length $len\n"
+    for l in d.mix.lines() {
+        let w = words_of(l)
+        if w.is_empty() || w[0] == "offset" || w[0] == "length" { continue }
+        if w[0] == "track" { if w.len() > 1 && used.contains(w[1]) { mix.push("$l\n") } } else if w[0] == "level" && w.len() == 3 { mix.push("level ${(some_number(w[1]) ?? 0.0) - shift} ${w[2]}\n") } else if w[0] == "backing" && w.len() == 3 { mix.push("backing backing.wav ${w[2]}\n") } else { mix.push("$l\n") }
+    }
+    std.sys.write_text("$dir/mix.txt", mix)?
+    (zero, len)
+}
+
+/// Copies `len` seconds of a sound from the moment `start` on; what lies outside it is silent.
+priv fn write_part(from: str, start: f64, len: f64, to: str) needs { std.sys.Fs } fails { Unreadable, std.sys.IoError } {
+    let all = wav_read(std.sys.Fs.read(from)?)?
+    let first = (start * 48000.0).round().to_i64()
+    let piece: Vec<Pair> = []
+    for i in 0..(len * 48000.0).to_i64() {
+        let k = first + i
+        piece.push(if k >= 0 && k < all.len().to_i64() { all[k.to_u64()] } else { Pair {} })
+    }
+    std.sys.Fs.write(to, wav_bytes(piece))?
+}

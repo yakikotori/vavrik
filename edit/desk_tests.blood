@@ -1,0 +1,70 @@
+namespace vavrik
+
+priv const SCORE: str = "% a small song\ntempo 100\nkey 0\nR 0.5\nA3 0.4 か loud=0.70 push=0.00\nB3 0.4 き loud=0.70 push=0.00\nR 0.3\nC4 0.5 く loud=0.70 push=0.00   % keep me\n"
+
+priv fn small_song() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/song")?
+    std.sys.Fs.write_atomic("/song/mix.txt", "% mix\ntrack lead m 0 0\noffset 1.5\n")?
+    std.sys.Fs.write_atomic("/song/lead.txt", SCORE)?
+    let c = ""
+    for i in 0..600u64 { c.push("${fixed(i.to_f64() * 0.005, 4)} 57.0000\n") }
+    std.sys.Fs.write_atomic("/song/lead.curve", c)?
+}
+
+
+test "opening and saving changes nothing until something is edited" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        small_song()?
+        let d = open_desk("/song")?
+        let before = std.sys.Fs.read_text("/song/lead.curve")?
+        save_song(mut d.home, d.tune)?
+        assert std.sys.Fs.read_text("/song/lead.txt")? == SCORE && std.sys.Fs.read_text("/song/lead.curve")? == before
+        assert !std.sys.Fs.exists("/song/history")?
+    } }
+}
+
+test "saving keeps one backup and refuses a file changed elsewhere" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        small_song()?
+        let d = open_desk("/song")?
+        let s = spans(d.tune.pages[0])
+        d.tune.pages[0] = transposed(d.tune.pages[0], [s[1].id], 2.0)
+        save_song(mut d.home, d.tune)?
+        let text = std.sys.Fs.read_text("/song/lead.txt")?
+        assert text.contains("C#4 0.4 き") && text.contains("% keep me") && text.contains("A3 0.4 か")
+        d.tune.pages[0] = transposed(d.tune.pages[0], [s[1].id], 1.0)
+        save_song(mut d.home, d.tune)?
+        let kept = std.sys.Fs.list("/song/history")?
+        assert kept.len() == 1
+        assert std.sys.Fs.read_text("/song/history/${kept[0].name}/lead.txt")? == SCORE
+        std.sys.Fs.write_atomic("/song/lead.txt", "R 1\n")?
+        d.tune.pages[0] = transposed(d.tune.pages[0], [s[1].id], 1.0)
+        let refused = false
+        save_song(mut d.home, d.tune) catch { _ => refused = true }
+        assert refused && std.sys.Fs.read_text("/song/lead.txt")? == "R 1\n"
+    } }
+}
+
+test "a song cannot name files outside its folder" {
+    for bad in ["../lead", "a/b", "C:x", "..", ""] {
+        let refused = false
+        let _ = plain_name(bad) catch { _ => {
+            refused = true
+            ""
+        } }
+        assert refused
+    }
+}
+
+test "a new note finds its place, but not on top of another" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        small_song()?
+        let d = open_desk("/song")?
+        let n = spans(d.tune.pages[0]).len()
+        let end = spans(d.tune.pages[0])[n - 1].end()
+        assert add_note(mut d, end + 0.5, .Some(64.0))
+        let s = spans(d.tune.pages[0])
+        assert s.len() == n + 1 && s[n].midi == 64.0 && d.picked == [s[n].id]
+        assert !add_note(mut d, s[0].at + 0.1, .Some(70.0)) && spans(d.tune.pages[0]).len() == n + 1
+    } }
+}

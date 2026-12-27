@@ -1,0 +1,633 @@
+namespace vavrik
+
+// Scores as an edit sees them: every line is kept, and only what changed is rewritten.
+
+/// Times closer than this are the same moment, seconds.
+priv const SAME: f64 = 0.00001
+/// A silence shorter than this is a rounding error, not a rest.
+priv const TOUCH: f64 = 0.0005
+
+pub struct Tone {
+    len: f64,
+    /// As it sounds, with the key of the song added.
+    midi: f64,
+    sounds: str,
+    comment: str = "",
+    loud: Option<f64> = .None,
+    croak: Option<f64> = .None,
+    push: Option<f64> = .None,
+    crack: Option<f64> = .None,
+    /// What is written on the note.
+    label: str = "",
+    /// Why he cannot sing it, in plain words. Empty if he can.
+    wrong: str = "",
+    /// Continues the note before it, which must touch it and end on a vowel.
+    held: bool = false,
+    /// Consonants after the vowel.
+    coda: u64 = 0
+}
+
+pub enum What {
+    Note(Tone)
+    Rest { len: f64 }
+    Air { out: bool, len: f64, loud: f64 }
+    Mic { kind: str }
+    /// A line that is kept but does not change.
+    Other
+}
+
+pub struct Entry { id: u64, at: f64, what: What }
+
+/// A score read forgivingly: a syllable he cannot sing is still a note.
+pub struct Sheet {
+    entries: Vec<Entry>,
+    start: f64,
+    beat: f64,
+    /// For notes fed by a `lyrics` line: that line, or -1, and what to show on the note.
+    fed: Vec<i64>,
+    fed_label: Vec<str>
+}
+
+priv fn some_number(s: str) -> Option<f64> {
+    let x = number(s) catch { _ => return .None }
+    if x.is_finite() { .Some(x) } else { .None }
+}
+
+priv fn some_positive(w: Vec<str>, k: u64) -> Option<f64> {
+    if k >= w.len() { return .None }
+    let .Some(x) = some_number(w[k]) else { return .None }
+    if x > 0.0 { .Some(x) } else { .None }
+}
+
+/// A number without needless zeros.
+priv fn short(x: f64) -> str {
+    let s = fixed(x, 6)
+    let n = s.len()
+    while n > 1 && s.byte(n - 1) == 48 { n -= 1 }
+    if s.byte(n - 1) == 46 { n -= 1 }
+    s[0..n].clone()
+}
+
+priv const NAMES: [str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+
+priv fn pitch_name(midi: f64) -> str {
+    let m = midi.round()
+    "${NAMES[std.f64.rem_euclid(m, 12.0).to_u64()]}${(floor(m / 12.0) - 1.0).to_i64()}"
+}
+
+priv fn line_end(text: str) -> str { if text.contains("\r\n") { "\r\n" } else { "\n" } }
+
+priv fn words_of(line: str) -> Vec<str> { std.text.split_whitespace(std.text.split(line, "%")[0]) }
+
+priv fn joined_words(w: Vec<str>, from: u64, to: u64) -> str {
+    let s = ""
+    for i in from..to {
+        if i > from { s.push(" ") }
+        s.push(w[i])
+    }
+    s
+}
+
+/// Everything after the first %.
+priv fn comment_of(line: str) -> str {
+    let at = line.find("%") ?? return ""
+    line[at + 1..line.len()].trim().clone()
+}
+
+priv fn read_tone(line: str, key: f64, beat: f64) -> Option<Tone> {
+    let w = words_of(line)
+    let .Some(value) = some_positive(w, 1) else { return .None }
+    let midi = pitch(w[0]) catch { _ => return .None }
+    let n = Tone { len: value * beat, midi: midi + key, sounds: "", comment: comment_of(line) }
+    let sounds: Vec<str> = []
+    for i in 2..w.len() {
+        let p = std.text.split(w[i], "=")
+        let v: Option<f64> = if p.len() == 2 { some_number(p[1]) } else { Option.None }
+        if v.is_some() && p[0] == "loud" { n.loud = v } else if v.is_some() && p[0] == "croak" { n.croak = v } else if v.is_some() && p[0] == "push" { n.push = v } else if v.is_some() && p[0] == "crack" { n.crack = v } else { sounds.push(w[i].clone()) }
+    }
+    n.sounds = joined_words(sounds, 0, sounds.len())
+    .Some(n)
+}
+
+priv fn read_sheet(source: str) -> Sheet {
+    let start = 0.35
+    let s = Sheet { entries: [], start, beat: 0.6, fed: [], fed_label: [] }
+    let at = start
+    let key = 0.0
+    let words: Vec<Spoken> = []
+    let next: u64 = 0
+    let from: i64 = -1
+    let i: i64 = -1
+    for line in source.lines() {
+        i += 1
+        let w = words_of(line)
+        let head = if w.is_empty() { "" } else { w[0].clone() }
+        let value = some_positive(w, 1)
+        let fed: i64 = -1
+        let label = ""
+        let len = 0.0
+        let what: What = .Other
+        if head == "key" {
+            if w.len() > 1 { key = some_number(w[1]) ?? key }
+        } else if head == "tempo" {
+            if value is .Some(v) { if at == start { s.beat = 60.0 / v } }
+        } else if head == "lyrics" {
+            words = if w.len() > 1 { spoken(w[1], joined_words(w, 2, std.num.max(w.len(), 2))) } else { [] }
+            next = 0
+            from = i
+        } else if head == "breath" || head == "sigh" {
+            if value is .Some(l) { if some_positive(w, 2) is .Some(loud) { what = .Air { out: head == "sigh", len: l, loud } } }
+        } else if head == "mic" {
+            if w.len() > 1 { what = .Mic { kind: w[1].clone() } }
+        } else if head == "R" {
+            if value is .Some(v) {
+                len = v * s.beat
+                what = .Rest { len }
+            }
+        } else if head != "" && head != "chord" && head != "swing" {
+            if read_tone(line, key, s.beat) is .Some(t) {
+                let n = t
+                if n.sounds.is_empty() && next < words.len() {
+                    n.sounds = words[next].sounds.clone()
+                    label = words[next].label.clone()
+                    fed = from
+                    next += 1
+                }
+                len = n.len
+                what = .Note(n)
+            }
+        }
+        s.entries.push(Entry { id: 0, at, what })
+        s.fed.push(fed)
+        s.fed_label.push(label)
+        at += len
+    }
+    s
+}
+
+priv fn same_maybe(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+/// Whether two notes are written the same, apart from their length.
+priv fn same_tone(a: Tone, b: Tone) -> bool {
+    a.midi == b.midi && a.sounds == b.sounds && a.comment == b.comment && same_maybe(a.loud, b.loud) && same_maybe(a.croak, b.croak)
+        && same_maybe(a.push, b.push) && same_maybe(a.crack, b.crack)
+}
+
+priv fn tone_line(n: Tone, key: f64, beats: str, fed: bool) -> str {
+    let s = "${pitch_name(n.midi - key)} $beats"
+    if !fed { s.push(" ${n.sounds}") }
+    if n.loud is .Some(v) { s.push(" loud=${short(v)}") }
+    if n.croak is .Some(v) { s.push(" croak=${short(v)}") }
+    if n.push is .Some(v) { s.push(" push=${short(v)}") }
+    if n.crack is .Some(v) { s.push(" crack=${short(v)}") }
+    if n.comment.len() > 0 { s.push(" % ${n.comment}") }
+    s
+}
+
+@derive(Copy)
+priv struct Slot { tick: i64, note: bool, k: u64, at: f64 }
+
+/// Writes edited entries over an old score. Lines that did not change keep their exact text, and
+/// rests take up whatever time is left. `lines` is the old line of each entry, or -1 if it is new.
+/// Also returns the new line of each entry.
+priv fn write_sheet(old: str, entries: Vec<Entry>, lines: Vec<i64>) -> (str, Vec<i64>) {
+    let text: Vec<str> = []
+    for l in old.lines() { text.push(l.clone()) }
+    let sheet = read_sheet(old)
+
+    // A lyrics line only survives if its own notes still follow it unchanged.
+    let loose: Vec<i64> = []
+    for l in 0..text.len() {
+        let all: u64 = 0
+        for f in sheet.fed { if f == l.to_i64() { all += 1 } }
+        if all == 0 { continue }
+        let kept: u64 = 0
+        for k in 0..entries.len() {
+            if lines[k] < 0 || sheet.fed[lines[k].to_u64()] != l.to_i64() { continue }
+            if entries[k].what is .Note(a) { if sheet.entries[lines[k].to_u64()].what is .Note(b) { if a.sounds == b.sounds { kept += 1 } } }
+        }
+        if kept != all { loose.push(l.to_i64()) }
+    }
+
+    // Kept lines stay between the notes they were written between.
+    let order: Vec<Slot> = []
+    for k in 0..entries.len() {
+        let at = entries[k].at
+        let note = entries[k].what is .Note(_)
+        if entries[k].what is .Other && lines[k] >= 0 {
+            for j in 0..entries.len() {
+                if lines[j] < 0 { continue }
+                if entries[j].what is .Note(n) { if lines[j] < lines[k] { at = most(at, entries[j].at + n.len) } }
+            }
+            for j in 0..entries.len() {
+                if lines[j] < 0 { continue }
+                if entries[j].what is .Note(_) { if lines[j] > lines[k] { at = least(at, entries[j].at) } }
+            }
+        }
+        order.push(Slot { tick: (at * 10000.0).round().to_i64(), note, k, at })
+    }
+    order.sort_by { (a: Slot, b: Slot) -> Ordering =>
+        if a.tick != b.tick { if a.tick < b.tick { Ordering.Less } else { Ordering.Greater } }
+        else if a.note != b.note { if b.note { Ordering.Less } else { Ordering.Greater } }
+        else if a.k < b.k { Ordering.Less } else if a.k > b.k { Ordering.Greater } else { Ordering.Equal }
+    }
+
+    let out: Vec<str> = []
+    let placed: Vec<i64> = Vec.filled(entries.len(), 0)
+    let at = sheet.start
+    let beat = 0.6
+    let key = 0.0
+    // The last old line written, if nothing new came after it.
+    let last: i64 = -1
+    let fresh = false
+    for slot in order {
+        let k = slot.k
+        let line = lines[k]
+        let goal = most(slot.at, at)
+        // The rests that stood here before stay if they still fit.
+        let rests = !fresh && line > last + 1
+        let sum = at
+        if rests {
+            for l in last + 1..line {
+                if sheet.entries[l.to_u64()].what is .Rest { len } { sum += len } else { rests = false }
+            }
+        }
+        if rests && (sum - goal).abs() < SAME {
+            for l in last + 1..line { out.push(text[l.to_u64()].clone()) }
+            at = sum
+        } else if goal - at > TOUCH {
+            let gap = short((goal - at) / beat)
+            at += (some_number(gap) ?? 0.0) * beat
+            out.push("R $gap")
+        }
+        let raw = if line >= 0 { text[line.to_u64()].clone() } else { "" }
+        placed[k] = out.len().to_i64()
+        match entries[k].what {
+            .Note(n) => {
+                let len = most(entries[k].at + n.len - at, TOUCH)
+                let was_fed = line >= 0 && sheet.fed[line.to_u64()] >= 0
+                let fed = was_fed && !loose.contains(sheet.fed[line.to_u64()])
+                let bare = was_fed && !fed
+                let old_len: f64 = -1.0
+                let same = false
+                if line >= 0 {
+                    if sheet.entries[line.to_u64()].what is .Note(b) {
+                        old_len = b.len
+                        same = same_tone(n, b)
+                    }
+                }
+                let same_len = (old_len - len).abs() < SAME
+                if same && same_len && !bare {
+                    let again = read_tone(raw, key, beat)
+                    same = false
+                    if again is .Some(r) { same = r.midi == n.midi }
+                } else { same = false }
+                if same {
+                    out.push(raw)
+                    at += old_len
+                } else {
+                    let beats = if same_len { words_of(raw)[1].clone() } else { short(len / beat) }
+                    at += (some_number(beats) ?? 0.0) * beat
+                    let m = n.clone()
+                    if bare && m.comment.is_empty() { m.comment = "\"${sheet.fed_label[line.to_u64()]}\"" }
+                    out.push(tone_line(m, key, beats, fed))
+                }
+            }
+            .Air { out: sigh, len, loud } => {
+                let same = false
+                if line >= 0 { if sheet.entries[line.to_u64()].what is .Air { out: o, len: l, loud: d } { same = o == sigh && l == len && d == loud } }
+                out.push(if same { raw } else { "${if sigh { "sigh" } else { "breath" }} ${short(len)} ${short(loud)}" })
+            }
+            .Mic { kind } => {
+                let same = false
+                if line >= 0 { if sheet.entries[line.to_u64()].what is .Mic { kind: o } { same = o == kind } }
+                out.push(if same { raw } else { "mic $kind" })
+            }
+            _ => {
+                let w = words_of(raw)
+                if w.len() > 1 {
+                    if w[0] == "key" { key = some_number(w[1]) ?? key }
+                    if w[0] == "tempo" { if some_positive(w, 1) is .Some(v) { beat = 60.0 / v } }
+                }
+                out.push(if loose.contains(line) { "% $raw" } else { raw })
+            }
+        }
+        fresh = line < 0
+        if line >= 0 { last = line }
+    }
+    if last >= 0 && !fresh {
+        let only_rests = true
+        for l in last.to_u64() + 1..text.len() { if !(sheet.entries[l].what is .Rest { len: _ }) { only_rests = false } }
+        if only_rests { for l in last.to_u64() + 1..text.len() { out.push(text[l].clone()) } }
+    }
+    if out == text { return (old.clone(), placed) }
+    let end = line_end(old)
+    let s = ""
+    for l in out {
+        s.push(l)
+        s.push(end)
+    }
+    (s, placed)
+}
+
+// Words
+
+pub struct Spoken { sounds: str, label: str }
+
+/// Fills in what the page shows about the sounds of a note.
+priv fn look(mut n: Tone) {
+    n.held = false
+    for t in std.text.split_whitespace(n.sounds) { if t == "-" { n.held = true } }
+    n.wrong = ""
+    n.coda = 0
+    if n.sounds.is_empty() {
+        n.wrong = "This note has no syllable yet."
+        return
+    }
+    let before = if n.held { "A3 1 a\n" } else { "" }
+    try {
+        let s = parse_score("${before}A3 1 ${n.sounds}")?
+        n.coda = s.notes[s.notes.len() - 1].coda.len()
+    } catch { Unreadable { why } => n.wrong = explain(why, n.sounds) }
+}
+
+priv fn is_kanji(c: u32) -> bool { (c >= 0x3400 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF) }
+
+priv fn explain(error: str, sounds: str) -> str {
+    for c in sounds.chars() { if is_kanji(c + 0) { return "${std.text.from_scalar(c + 0)} is kanji. Write how it sounds, in kana." } }
+    if error.contains("unreadable kana") { return "He cannot read $sounds. Use one kana syllable, like か, きゃ or ねー." }
+    if error.contains("two vowels") { return "That is more than one syllable. Each note sings one." }
+    if error.contains("needs a vowel") { return "There is no vowel here to sing on." }
+    if error.contains("whispered") { return "Only i and u can be whispered with *." }
+    let p = std.text.split(error, "unknown sound `")
+    if p.len() > 1 { return "He does not know the sound ${std.text.split(p[1], "`")[0]}." }
+    "He cannot sing $sounds."
+}
+
+priv fn vowel_letter(g: str) -> bool { among("|а|о|у|э|ы|и|я|ю|е|ё|a|e|i|o|u|y|", std.text.lower(g)) }
+
+/// Cuts a written word into as many pieces as it has syllables.
+priv fn pieces(word: str, n: u64) -> Vec<str> {
+    let c = glyphs(word.replace("+", ""))
+    let size = c.len()
+    if n < 2 { return if n == 0 { [] } else { [joined_from(c, 0)] } }
+    let latin = false
+    for g in c { if g.byte(0) < 128 { latin = true } }
+    let groups: Vec<u64> = []
+    for i in 0..size { if vowel_letter(c[i]) && !(latin && i > 0 && vowel_letter(c[i - 1])) { groups.push(i) } }
+    if latin && groups.len() > n && c[size - 1] == "e" { groups.truncate(groups.len() - 1) }
+    let cuts: Vec<u64> = [0]
+    for k in 1..n {
+        if groups.len() != n {
+            cuts.push(k * size / n)
+            continue
+        }
+        let to = groups[k]
+        let from = groups[k - 1] + 1
+        while from < to && vowel_letter(c[from]) { from += 1 }
+        cuts.push(if to - from > 1 { from + 1 } else { from })
+    }
+    cuts.push(size)
+    let out: Vec<str> = []
+    for k in 0..n {
+        let s = ""
+        for i in cuts[k]..cuts[k + 1] { s.push(c[i]) }
+        out.push(s)
+    }
+    out
+}
+
+priv fn is_word_glyph(g: str) -> bool {
+    if among("|+|'|\u{301}|\u{2019}|", g) { return true }
+    for c in g.chars() { return std.text.is_alphabetic(c) }
+    false
+}
+
+/// Russian or English words, one syllable each.
+priv fn spoken(lang: str, words: str) -> Vec<Spoken> {
+    let all = read_text(lang, words) catch { _ => return [] }
+    let sounds: Vec<str> = []
+    for s in all.syllables { sounds.push(joined_words(s, 0, s.len())) }
+    let labels: Vec<str> = []
+    let carry = ""
+    let word = ""
+    let clean = glyphs(words)
+    clean.push(" ")
+    for g in clean {
+        if is_word_glyph(g) {
+            word.push(g)
+            continue
+        }
+        if word.is_empty() { continue }
+        let n: u64 = 0
+        try { n = read_text(lang, word)?.syllables.len() } catch { _ => {} }
+        if n == 0 { carry.push("$word ") }
+        for p in pieces(word, n) {
+            labels.push("$carry$p")
+            carry = ""
+        }
+        word = ""
+    }
+    let fits = labels.len() == sounds.len()
+    let out: Vec<Spoken> = []
+    for i in 0..sounds.len() { out.push(Spoken { sounds: sounds[i].clone(), label: if fits { labels[i].clone() } else { sounds[i].clone() } }) }
+    out
+}
+
+/// Cuts kana into syllables; a small っ, a long ー or an ん stays with the one before.
+priv fn cut_kana(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in glyphs(s) {
+        if out.len() > 0 && "ゃゅょぁぃぅぇぉャュョァィゥェォーっッんン*".contains(g) { out[out.len() - 1].push(g) } else { out.push(g.clone()) }
+    }
+    out
+}
+
+priv fn script(t: str) -> str {
+    let latin = false
+    for c in t.chars() {
+        if c >= 0x400 && c <= 0x4FF { return "ru" }
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { latin = true }
+    }
+    if latin { "en" } else { "" }
+}
+
+/// Turns what was typed into syllables.
+priv fn typed(s: str, wanted: u64) -> Vec<Spoken> {
+    let clean = ""
+    for g in glyphs(s) { clean.push(if among("|%|=|,|.|!|?|、|。|", g) { " " } else { g.clone() }) }
+    let tokens = std.text.split_whitespace(clean)
+    let whole = joined_words(tokens, 0, tokens.len())
+    if wanted == 1 && whole != "I" {
+        let phones = true
+        for t in tokens { if t != "-" && find_sound(t).is_none() { phones = false } }
+        let n = Tone { len: 1.0, midi: 57.0, sounds: whole.clone() }
+        look(mut n)
+        if phones || n.wrong.is_empty() { return [Spoken { sounds: whole.clone(), label: whole.clone() }] }
+    }
+    let out: Vec<Spoken> = []
+    let k: u64 = 0
+    while k < tokens.len() {
+        let lang = script(tokens[k])
+        let end = k + 1
+        if lang.is_empty() {
+            let parts: Vec<str> = if is_kana(tokens[k].replace("*", "")) { cut_kana(tokens[k]) } else { [tokens[k].clone()] }
+            for p in parts { out.push(Spoken { sounds: p.clone(), label: p.clone() }) }
+        } else {
+            while end < tokens.len() && script(tokens[end]) == lang { end += 1 }
+            for x in spoken(lang, joined_words(tokens, k, end)) { out.push(Spoken { sounds: x.sounds.clone(), label: x.label.clone() }) }
+        }
+        k = end
+    }
+    out
+}
+
+/// A spelling is remembered as a quoted comment at the end of the note.
+priv fn remembered(n: Tone) -> str {
+    let c = n.comment.clone()
+    if c.len() > 2 && c.starts_with("\"") && c.ends_with("\"") { return c[1..c.len() - 1].clone() }
+    let small = false
+    for x in n.sounds.chars() {
+        if x > 127 { return n.sounds.clone() }
+        if x >= 97 && x <= 122 { small = true }
+    }
+    if small { n.sounds.replace(" ", "") } else { n.sounds.clone() }
+}
+
+// Files
+
+/// Puts new levels into mix.txt: loudness and side of a track, or of the instrumental if `name` is empty.
+priv fn remix(mix: str, name: str, gain: f64, pan: f64) -> str {
+    let out = ""
+    let end = line_end(mix)
+    for raw in mix.lines() {
+        let l = raw.clone()
+        let w = std.text.split_whitespace(l)
+        if w.len() > 2 && name.is_empty() && w[0] == "backing" { l = reword(l, 2, gain) }
+        if w.len() > 4 && name.len() > 0 && w[0] == "track" && w[1] == name { l = reword(reword(l, 4, gain), 3, pan) }
+        out.push(l)
+        out.push(end)
+    }
+    if mix.ends_with("\n") { out } else { out[0..out.len() - end.len()].clone() }
+}
+
+/// Replaces one number of a line if it differs, and leaves the rest alone.
+priv fn reword(line: str, k: u64, v: f64) -> str {
+    let seen: u64 = 0
+    let from: i64 = -1
+    for i in 0..line.len() + 1 {
+        let gap = i == line.len() || line.byte(i) == 32 || line.byte(i) == 9 || line.byte(i) == 13
+        if !gap && from < 0 { from = i.to_i64() }
+        if gap && from >= 0 {
+            let f = from.to_u64()
+            if seen == k {
+                let old = some_number(line[f..i])
+                if old is .Some(o) { if (o - v).abs() > 0.001 { return "${line[0..f]}${short(v)}${line[i..line.len()]}" } }
+                return line.clone()
+            }
+            seen += 1
+            from = -1
+        }
+    }
+    line.clone()
+}
+
+/// Puts new pitches into a curve file; lines whose pitch did not change keep their text.
+priv fn bend(text: str, old: Vec<Point>, new: Vec<Point>) -> str {
+    let changed = old.len() != new.len()
+    if !changed { for i in 0..new.len() { if (new[i].v - old[i].v).abs() >= 0.00005 { changed = true } } }
+    if !changed { return text.clone() }
+    let end = line_end(text)
+    let out = ""
+    let i: u64 = 0
+    for l in text.lines() {
+        if i < new.len() && (new[i].v - old[i].v).abs() >= 0.00005 { out.push("${std.text.split(l, " ")[0]} ${fixed(new[i].v, 4)}") } else { out.push(l) }
+        out.push(end)
+        i += 1
+    }
+    for k in i..std.num.max(new.len(), i) { out.push("${fixed(new[k].t, 4)} ${fixed(new[k].v, 4)}$end") }
+    out
+}
+
+pub struct Piece { score: str, curve: Vec<Point> }
+
+/// One stretch of a part as a score of its own, starting `zero` seconds later.
+priv fn cut_piece(score: str, curve: Vec<Point>, zero: f64, from: f64, to: f64) -> Option<Piece> {
+    let sheet = read_sheet(score)
+    let n = sheet.entries.len()
+    let first = n
+    for k in 0..n {
+        if sheet.entries[k].what is .Note(t) {
+            if first == n && sheet.entries[k].at + t.len > from + TOUCH && sheet.entries[k].at < to - TOUCH { first = k }
+        }
+    }
+    if first == n { return .None }
+    // A held note needs the one it continues.
+    for back in 0..first {
+        let k = first
+        let held = false
+        if sheet.entries[k].what is .Note(t) { held = among("|${t.sounds.replace(" ", "|")}|", "-") }
+        if !held { break }
+        while k > 0 {
+            k -= 1
+            if sheet.entries[k].what is .Note(_) { break }
+        }
+        first = k
+    }
+    let out = ""
+    let at = sheet.start
+    let key = 0.0
+    let k: u64 = 0
+    for raw in score.lines() {
+        let e = sheet.entries[k].at
+        let here = k
+        k += 1
+        let gap = e - zero - at
+        let early = e - zero < sheet.start - SAME
+        match sheet.entries[here].what {
+            .Other => {
+                let w = words_of(raw)
+                let head = if w.is_empty() { "" } else { w[0].clone() }
+                if head == "key" && w.len() > 1 { key = some_number(w[1]) ?? key }
+                if head != "lyrics" { out.push("$raw\n") }
+            }
+            .Note(t) => {
+                if here < first || e >= to - TOUCH || early { continue }
+                if gap > SAME {
+                    out.push("R ${gap / sheet.beat}\n")
+                    at += gap
+                }
+                out.push("${tone_line(t, key, "${t.len / sheet.beat}", false)}\n")
+                at += t.len
+            }
+            .Rest { len: _ } => {}
+            _ => {
+                if e < from - 0.3 || e >= to || early { continue }
+                if gap > SAME {
+                    out.push("R ${gap / sheet.beat}\n")
+                    at += gap
+                }
+                out.push("$raw\n")
+            }
+        }
+    }
+    let near: Vec<Point> = []
+    for p in curve { if p.t - zero > -0.01 && p.t < to + 1.0 { near.push(Point { t: p.t - zero, v: p.v }) } }
+    if curve.len() > 0 && near.len() < 2 {
+        let v = curve[curve.len() - 1].v
+        near = [Point { t: 0.0, v }, Point { t: 1.0, v }]
+    }
+    .Some(Piece { score: out, curve: near })
+}
+
+priv fn curve_text(c: Vec<Point>) -> str {
+    let s = ""
+    for p in c { s.push("${fixed(p.t, 4)} ${fixed(p.v, 4)}\n") }
+    s
+}

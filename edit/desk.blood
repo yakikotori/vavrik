@@ -1,0 +1,227 @@
+namespace vavrik
+
+// A song being changed: which notes are picked, and what each edit does to them.
+
+pub struct Desk {
+    home: Home,
+    tune: Tune,
+    /// The track the edits are for.
+    active: u64 = 0,
+    picked: Vec<u64> = [],
+    /// A picked breath or noise instead of notes.
+    marker: u64 = 0,
+    at: f64 = 0.0,
+    words: str = "",
+    fix: str = "",
+    say: str = "",
+    bad: bool = false
+}
+
+priv const NOISES: [str; 3] = ["bump", "crackle", "squeal"]
+
+pub struct Mood { name: str, loud: f64, push: f64, croak: f64 }
+
+priv fn moods() -> Vec<Mood> {
+    [
+        Mood { name: "Plain", loud: 0.7, push: 0.0, croak: 0.0 }
+        Mood { name: "Mumbling", loud: 0.55, push: -0.9, croak: 0.0 }
+        Mood { name: "Shy", loud: 0.45, push: -0.4, croak: 0.0 }
+        Mood { name: "Loud", loud: 0.88, push: 0.4, croak: 0.0 }
+        Mood { name: "Straining", loud: 0.92, push: 0.95, croak: 0.0 }
+        Mood { name: "Croaking", loud: 0.7, push: 0.0, croak: 0.7 }
+    ]
+}
+
+priv fn open_desk(dir: str) -> Desk needs { std.sys.Fs } fails { Unreadable } {
+    let clean = dir.replace("\\", "/")
+    while clean.ends_with("/") { clean = clean[0..clean.len() - 1].clone() }
+    let (home, tune) = open_song(clean)?
+    Desk { home, tune }
+}
+
+priv fn warn(mut d: Desk, text: str) {
+    d.say = text.clone()
+    d.bad = true
+}
+
+priv fn change(mut d: Desk, move next: Tune) { d.tune = next }
+
+priv fn change_page(mut d: Desk, move p: Page) { d.tune.pages[d.active] = p }
+
+priv fn here(d: Desk) -> Page { d.tune.pages[d.active].clone() }
+
+/// The picked notes in order of time.
+priv fn chosen(d: Desk) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for s in spans(d.tune.pages[d.active]) { if d.picked.contains(s.id) { out.push(s) } }
+    out
+}
+
+priv fn pick(mut d: Desk, move ids: Vec<u64>) {
+    d.picked = ids
+    d.marker = 0
+    d.fix = ""
+    fill_words(mut d)
+}
+
+priv fn fill_words(mut d: Desk) {
+    let s = ""
+    for c in chosen(d) {
+        if d.tune.pages[d.active].entries[c.k].what is .Note(n) {
+            if s.len() > 0 { s.push(" ") }
+            s.push(n.label)
+        }
+    }
+    d.words = s
+}
+
+priv fn new_id(mut d: Desk) -> u64 {
+    let id = d.home.next_id
+    d.home.next_id += 1
+    id
+}
+
+/// Changes every picked note.
+priv fn edit_picked(mut d: Desk, f: |mut Tone| -> ()) {
+    let p = here(d)
+    for k in 0..p.entries.len() {
+        if !d.picked.contains(p.entries[k].id) { continue }
+        if p.entries[k].what is .Note(n) {
+            let m = n.clone()
+            f(mut m)
+            p.entries[k].what = .Note(m)
+        }
+    }
+    change_page(mut d, p)
+}
+
+priv fn put_mood(mut d: Desk, m: Mood) {
+    edit_picked(mut d) { mut n =>
+        n.loud = .Some(m.loud)
+        n.push = .Some(m.push)
+        n.croak = if m.croak > 0.0 { .Some(m.croak) } else { .None }
+        n.crack = .None
+    }
+}
+
+/// Sings the typed words on the picked notes, one syllable each.
+priv fn set_words(mut d: Desk) -> bool {
+    let on = chosen(d)
+    if on.is_empty() { return true }
+    if d.words.trim().is_empty() {
+        d.fix = "Type a syllable, or - to hold the note before."
+        return false
+    }
+    let got = typed(d.words, on.len())
+    if got.len() != on.len() {
+        let many = if got.len() == 1 { "1 syllable" } else { "${got.len()} syllables" }
+        d.fix = if on.len() == 1 { "That is $many. Pick more notes for it, or split this one." } else { "That is $many, but ${on.len()} notes are picked." }
+        return false
+    }
+    let p = here(d)
+    let differs = false
+    let wrong = ""
+    for i in 0..on.len() {
+        if p.entries[on[i].k].what is .Note(n) {
+            let m = n.clone()
+            if m.label != got[i].label || m.sounds != got[i].sounds {
+                if m.label != got[i].label { differs = true }
+            }
+            put_words(mut m, got[i])
+            if wrong.is_empty() { wrong = m.wrong.clone() }
+            p.entries[on[i].k].what = .Note(m)
+        }
+    }
+    if differs { change_page(mut d, p) }
+    fill_words(mut d)
+    d.fix = wrong
+    d.fix.is_empty()
+}
+
+priv fn add_note(mut d: Desk, when: f64, midi: Option<f64>) -> bool {
+    let p = here(d)
+    let s = spans(p)
+    let t = most(when, p.start)
+    let before: Option<Span> = .None
+    let after: Option<Span> = .None
+    for x in s {
+        if x.at <= t { before = .Some(x) } else if after.is_none() { after = .Some(x) }
+    }
+    if before is .Some(b) {
+        if b.end() > t + MIN {
+            warn(mut d, "There is already a note here. Split it, or pick an empty spot.")
+            return false
+        }
+        t = most(t, b.end())
+    }
+    let len = 0.2
+    if after is .Some(a) { len = least(len, a.at - t) }
+    if len < MIN {
+        warn(mut d, "There is no room for a note here.")
+        return false
+    }
+    let kana = true
+    let pitch_near = 57.0
+    let near = before ?? (after ?? Span { id: 0, k: 0, at: 0.0, len: 0.0, midi: -1.0 })
+    if near.midi >= 0.0 {
+        pitch_near = near.midi
+        if p.entries[near.k].what is .Note(n) { kana = !n.sounds.is_empty() && n.sounds.byte(0) >= 0xE0 }
+    }
+    let n = Tone { len, midi: midi ?? pitch_near, sounds: "", loud: .Some(0.7) }
+    let x = typed(if kana { "ら" } else { "la" }, 1)
+    put_words(mut n, x[0])
+    let id = new_id(mut d)
+    p.entries.push(Entry { id, at: t, what: .Note(n) })
+    let ids: Vec<u64> = [id]
+    p.curve = reshape(p.curve, spans(p), ids, .Flat)
+    snap_marks(mut p)
+    change_page(mut d, p)
+    pick(mut d, ids)
+    true
+}
+
+priv fn add_mark(mut d: Desk, k: u64) {
+    let p = here(d)
+    let id = new_id(mut d)
+    let at = snap_mark(d.at, spans(p), p.start)
+    p.entries.push(Entry { id, at, what: match k {
+        1 => .Air { out: false, len: 0.18, loud: 0.1 }
+        2 => .Air { out: true, len: 0.4, loud: 0.1 }
+        _ => .Mic { kind: NOISES[k - 3].clone() }
+    } })
+    change_page(mut d, p)
+    pick(mut d, [])
+    d.marker = id
+}
+
+priv fn split_picked(mut d: Desk, fresh: u64) {
+    let all = spans(d.tune.pages[d.active])
+    let on = chosen(d)
+    let found: Option<Span> = if on.len() > 0 { .Some(on[0]) } else { Option.None }
+    if found.is_none() { for s in all { if s.at < d.at && s.end() > d.at { found = .Some(s) } } }
+    let .Some(n) = found else {
+        warn(mut d, "There is no note to split.")
+        return
+    }
+    if n.len < 2.0 * MIN {
+        warn(mut d, "That note is too short to split.")
+        return
+    }
+    let cut = if d.at > n.at + MIN && d.at < n.end() - MIN { d.at } else { n.at + n.len / 2.0 }
+    let p = split_note(d.tune.pages[d.active], n.id, cut, fresh)
+    change_page(mut d, p)
+    pick(mut d, [fresh])
+}
+
+priv fn remove_picked(mut d: Desk) {
+    let gone: Vec<u64> = if d.marker > 0 { [d.marker] } else { d.picked.clone() }
+    if gone.is_empty() { return }
+    let p = without(d.tune.pages[d.active], gone)
+    change_page(mut d, p)
+    pick(mut d, [])
+}
+
+priv fn span_of(d: Desk, id: u64) -> Span {
+    for s in spans(d.tune.pages[d.active]) { if s.id == id { return s } }
+    Span { id: 0, k: 0, at: 0.0, len: 0.0, midi: 57.0 }
+}

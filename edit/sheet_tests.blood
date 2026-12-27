@@ -1,0 +1,190 @@
+namespace vavrik
+
+priv const SONG: str = "% A song\ntempo 120\nkey -4\n\nchord Am\nBb3 1/2 か loud=0.7 % keep me\nR 1/4\nmic bump\nR 1/4 % still\nA3 1 v' i k push=-0.5\nbreath 0.1700 0.09\nR 0.5\nchord C\nfoo bar\nC4 2 す\nD4 1 -\nR 4\n% end\n"
+
+/// Everything but the rests, with the lines they stand on.
+priv fn entries_of(s: str) -> (Vec<Entry>, Vec<i64>) {
+    let sheet = read_sheet(s)
+    let e: Vec<Entry> = []
+    let l: Vec<i64> = []
+    for k in 0..sheet.entries.len() {
+        if sheet.entries[k].what is .Rest { len: _ } { continue }
+        e.push(sheet.entries[k].clone())
+        l.push(k.to_i64())
+    }
+    (e, l)
+}
+
+/// Start, length and pitch of every note, as the singer reads them.
+priv fn sung(s: str) -> Vec<[f64; 3]> fails { Unreadable } {
+    let out: Vec<[f64; 3]> = []
+    for n in parse_score(s)?.notes { out.push([n.at, n.len, n.midi]) }
+    out
+}
+
+priv fn near(a: Vec<[f64; 3]>, b: Vec<[f64; 3]>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if (a[i][0] - b[i][0]).abs() > 0.00001 || (a[i][1] - b[i][1]).abs() > 0.00001 || a[i][2] != b[i][2] { return false } }
+    true
+}
+
+test "an untouched song is saved letter for letter" {
+    for s in [SONG.clone(), SONG.replace("\n", "\r\n"), SONG.trim_end().clone(), "tempo 90\nlyrics ru вод+а\nA3 1\nB3 1 % x\nR 2"] {
+        let (e, l) = entries_of(s)
+        let (out, placed) = write_sheet(s, e, l)
+        assert out == s
+        assert placed == l
+    }
+}
+
+test "edits and the singer agree on times" {
+    let s = SONG.replace("foo bar\n", "")
+    let mine: Vec<[f64; 3]> = []
+    for e in read_sheet(s).entries { if e.what is .Note(n) { mine.push([e.at, n.len, n.midi]) } }
+    assert mine == sung(s)?
+}
+
+priv fn shift_entry(mut e: Entry, dt: f64, longer: f64, up: f64) {
+    e.at += dt
+    if e.what is .Note(n) {
+        let m = n.clone()
+        m.len += longer
+        m.midi += up
+        e.what = .Note(m)
+    }
+}
+
+test "one change leaves the rest alone" {
+    let s = SONG.replace("foo bar\n", "")
+    let (e, l) = entries_of(s)
+    let k = l.find_index { (x: i64) -> bool => x == 9 } ?? 0
+    shift_entry(mut e[k], 0.0371, -0.1002, 2.0)
+    let (out, _) = write_sheet(s, e, l)
+    let want = sung(s)?
+    want[1] = [want[1][0] + 0.0371, want[1][1] - 0.1002, want[1][2] + 2.0]
+    assert near(want, sung(out)?)
+    let gone: Vec<str> = []
+    for a in s.lines() {
+        let kept = false
+        for b in out.lines() { if a == b { kept = true } }
+        if !kept { gone.push(a.clone()) }
+    }
+    assert gone == ["R 1/4 % still", "A3 1 v' i k push=-0.5"]
+    assert out.contains("push=-0.5")
+}
+
+test "notes come and go without moving the others" {
+    let s = SONG.replace("foo bar\n", "")
+    let (e, l) = entries_of(s)
+    let k = l.find_index { (x: i64) -> bool => x == 9 } ?? 0
+    let new = e[k].clone()
+    let _ = e.remove(k)?
+    let _ = l.remove(k)?
+    let (less, _) = write_sheet(s, e, l)
+    let want = sung(s)?
+    let gone = want[1]
+    let _ = want.remove(1)?
+    assert near(want, sung(less)?)
+    let (e2, l2) = entries_of(less)
+    shift_entry(mut new, 0.2, 0.1 - gone[1], 0.0)
+    e2.push(new)
+    l2.push(-1)
+    let (more, placed) = write_sheet(less, e2, l2)
+    want.insert(1, [gone[0] + 0.2, 0.1, gone[2]])?
+    assert near(want, sung(more)?)
+    let at = placed[placed.len() - 1]
+    let i: i64 = 0
+    for line in more.lines() {
+        if i == at { assert line.contains("v' i k") }
+        i += 1
+    }
+}
+
+test "a long edit does not drift" {
+    let s = "tempo 97\n"
+    for _ in 0..400u64 { s.push("A3 1/3 か\nR 1/7\n") }
+    let (e, l) = entries_of(s)
+    for k in 0..e.len() { if e[k].what is .Note(n) { shift_entry(mut e[k], 0.0, -0.223 * n.len, 0.0) } }
+    let (out, _) = write_sheet(s, e, l)
+    let a = sung(s)?
+    let b = sung(out)?
+    assert (a[399][0] - b[399][0]).abs() < 0.00001
+}
+
+test "changing one lyric keeps the other words" {
+    let s = "tempo 90\nlyrics ru вод+а\nA3 1\nB3 1\nR 1\nlyrics en frog\nC4 1\n"
+    let (e, l) = entries_of(s)
+    if e[3].what is .Note(n) {
+        let m = n.clone()
+        assert m.sounds == "d a"
+        m.sounds = "k a"
+        e[3].what = .Note(m)
+    }
+    let (out, _) = write_sheet(s, e, l)
+    assert out == "tempo 90\n% lyrics ru вод+а\nA3 1 v a % \"во\"\nB3 1 k a % \"да\"\nR 1\nlyrics en frog\nC4 1\n"
+    assert parse_score(out)?.notes[2].onset.len() == 2
+}
+
+priv fn trouble(s: str) -> str {
+    let n = Tone { len: 1.0, midi: 57.0, sounds: s.clone() }
+    look(mut n)
+    n.wrong.clone()
+}
+
+test "broken syllables are explained" {
+    assert trouble("花").contains("kanji")
+    assert trouble("すき").contains("more than one")
+    assert trouble("k").contains("no vowel")
+    assert trouble("a qq").contains("know the sound qq")
+    assert trouble("か*").contains("whispered")
+    assert trouble("").contains("no syllable")
+    let n = Tone { len: 1.0, midi: 57.0, sounds: "- っ" }
+    look(mut n)
+    assert n.wrong.is_empty() && n.held && n.coda == 1
+}
+
+priv fn as_typed(s: str, n: u64) -> str {
+    let out = ""
+    for x in typed(s, n) { out.push("${if out.is_empty() { "" } else { "|" }}${x.sounds}=${x.label}") }
+    out
+}
+
+test "typed words become syllables" {
+    assert as_typed("てがみ", 3) == "て=て|が=が|み=み"
+    assert as_typed("しょーねん", 2) == "しょー=しょー|ねん=ねん"
+    assert as_typed("クン", 1) == "クン=クン"
+    assert as_typed("вик", 1) == "v' i k=вик"
+    assert as_typed("вода", 2) == "v o=во|d @=да"
+    assert as_typed("frog", 1) == "F R AA G=frog"
+    assert as_typed("I", 1) == "AY=I"
+    assert as_typed("v' i k", 1) == "v' i k=v' i k"
+    assert as_typed("か - い", 3) == "か=か|-=-|い=い"
+}
+
+test "levels change one word" {
+    let m = "backing b.wav 0 % quiet\ntrack lead m 0 -3\ntrack low  m 0.5 0\nlevel 1 2\n"
+    assert remix(m, "", -2.5, 0.0) == m.replace("b.wav 0", "b.wav -2.5")
+    assert remix(m, "low", 1.0, -0.25) == m.replace("low  m 0.5 0", "low  m -0.25 1")
+    assert remix(m, "lead", -3.0, 0.0) == m
+    assert remix("track low m 0 -3 0.02", "low", 0.0, 1.0) == "track low m 1 0 0.02"
+}
+
+test "curves change only where bent" {
+    let c = "0.0000 50.1\n0.0050 50.2\n0.0100 50.3\n"
+    let old = read_curve(c)?
+    assert bend(c, old, old) == c
+    let new = old.clone()
+    new[1].v = 52.0
+    assert bend(c, old, new) == "0.0000 50.1\n0.0050 52.0000\n0.0100 50.3\n"
+    new.push(Point { t: 0.015, v: 51.5 })
+    assert bend(c, old, new).ends_with("0.0150 51.5000\n")
+}
+
+test "a cut piece sings the same notes" {
+    let s = SONG.replace("foo bar\n", "")
+    let all = sung(s)?
+    let .Some(c) = cut_piece(s, [], 1.0, all[3][0], all[3][0] + all[3][1]) else { fail Unreadable { why: "nothing cut" } }
+    let want: Vec<[f64; 3]> = []
+    for i in 2..all.len() { want.push([all[i][0] - 1.0, all[i][1], all[i][2]]) }
+    assert near(want, sung(c.score)?)
+}

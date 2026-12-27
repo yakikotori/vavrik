@@ -1,0 +1,341 @@
+namespace vavrik
+
+// A song and what can be done to its notes. An edit makes a new song;
+// the old ones are the undo history.
+
+/// The shortest a note can be made, seconds.
+priv const MIN: f64 = 0.04
+
+/// One Vavrik: his score and the pitch he follows, on the clock of the lead.
+pub struct Page {
+    name: str, start: f64, beat: f64, late: f64,
+    /// Decibels, and -1 left to 1 right.
+    gain: f64, pan: f64,
+    entries: Vec<Entry>,
+    curve: Vec<Point>
+}
+
+/// `round` is how full or bright his high notes are, from the `round` line of mix.txt.
+pub struct Tune { rev: u64, backed: bool, backing: f64, round: f64, pages: Vec<Page> }
+
+/// Where a note lies. `k` is its place among the entries.
+@derive(Copy)
+pub struct Span { id: u64, k: u64, at: f64, len: f64, midi: f64 }
+
+pub fn Span.end(s: Span) -> f64 { s.at + s.len }
+
+/// The notes of a page in order of time.
+priv fn spans(p: Page) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let sorted = true
+    for k in 0..p.entries.len() {
+        if p.entries[k].what is .Note(n) {
+            if out.len() > 0 && p.entries[k].at < out[out.len() - 1].at { sorted = false }
+            out.push(Span { id: p.entries[k].id, k, at: p.entries[k].at, len: n.len, midi: n.midi })
+        }
+    }
+    if !sorted { out.sort_by { (a: Span, b: Span) -> Ordering => if a.at < b.at { Ordering.Less } else if a.at > b.at { Ordering.Greater } else { Ordering.Equal } } }
+    out
+}
+
+priv fn touching(a: Span, b: Span) -> bool { b.at - a.end() < TOUCH }
+
+/// What is wrong with note `i` of the page.
+priv fn wrong_with(p: Page, s: Vec<Span>, i: u64) -> str {
+    let .Note(n) = p.entries[s[i].k].what else { return "" }
+    if n.wrong.len() > 0 { return n.wrong.clone() }
+    if !n.held { return "" }
+    if i == 0 || !touching(s[i - 1], s[i]) { return "This note holds the one before it, but nothing touches it. Close the gap or give it a syllable." }
+    if p.entries[s[i - 1].k].what is .Note(b) { if b.coda > 0 { return "The note before ends on a consonant, so there is nothing to hold." } }
+    ""
+}
+
+/// Breaths and mic noises can only sit beside a note, never inside it.
+priv fn snap_mark(t: f64, s: Vec<Span>, start: f64) -> f64 {
+    for n in s { if n.at < t - 0.000001 && n.end() > t + 0.000001 { return if t - n.at < n.end() - t { n.at } else { n.end() } } }
+    most(t, start)
+}
+
+priv fn snap_marks(mut p: Page) {
+    let s = spans(p)
+    for k in 0..p.entries.len() {
+        let mark = match p.entries[k].what { .Air { out: _, len: _, loud: _ } => true, .Mic { kind: _ } => true, _ => false }
+        if mark { p.entries[k].at = snap_mark(p.entries[k].at, s, p.start) }
+    }
+}
+
+/// Puts notes where `after` says.
+priv fn place(mut p: Page, after: Vec<Span>) {
+    for a in after {
+        p.entries[a.k].at = a.at
+        if p.entries[a.k].what is .Note(n) {
+            if n.len == a.len && n.midi == a.midi { continue }
+            let m = n.clone()
+            m.len = a.len
+            m.midi = a.midi
+            p.entries[a.k].what = .Note(m)
+        }
+    }
+    snap_marks(mut p)
+}
+
+// The pitch line
+
+/// The first point at or after t.
+priv fn lower(c: Vec<Point>, t: f64) -> u64 {
+    let a: u64 = 0
+    let b = c.len()
+    while a < b {
+        let m = (a + b) / 2
+        if c[m].t < t { a = m + 1 } else { b = m }
+    }
+    a
+}
+
+priv fn sample(c: Vec<Point>, t: f64) -> f64 {
+    let k = lower(c, t)
+    if k == 0 { return c[0].v }
+    if k == c.len() { return c[k - 1].v }
+    lerp(c[k - 1].v, c[k].v, (t - c[k - 1].t) / (c[k].t - c[k - 1].t))
+}
+
+/// Makes sure the line reaches the end of the last note.
+priv fn reach(mut c: Vec<Point>, t: f64) {
+    if c.len() < 2 { return }
+    let last = c[c.len() - 1]
+    let gap = last.t - c[c.len() - 2].t
+    let k: u64 = 1
+    while last.t + gap * (k - 1).to_f64() < t {
+        c.push(Point { t: last.t + gap * k.to_f64(), v: last.v })
+        k += 1
+    }
+}
+
+priv fn unmoved(a: Span, b: Span) -> bool { a.at == b.at && a.len == b.len }
+
+/// Moves and stretches the line with its notes. Both lists hold the same notes.
+priv fn carry(c: Vec<Point>, before: Vec<Span>, after: Vec<Span>) -> Vec<Point> {
+    let n = after.len()
+    let a = n
+    let b: u64 = 0
+    for i in 0..n {
+        if !unmoved(before[i], after[i]) {
+            if a == n { a = i }
+            b = i
+        }
+    }
+    let out = c.clone()
+    if a == n || c.len() < 2 { return out }
+    reach(mut out, after[n - 1].end())
+    let from = if a > 0 { least(before[a - 1].end(), after[a - 1].end()) } else { 0.0 }
+    let to = if b + 1 < n { most(before[b + 1].at, after[b + 1].at) } else { std.f64.INFINITY }
+    // How many notes have begun by this point.
+    let j = a
+    for k in 0..out.len() {
+        let t = out[k].t
+        if t < from || t > to { continue }
+        while j < n && after[j].at <= t { j += 1 }
+        let old = t
+        if j > 0 && t < after[j - 1].end() {
+            if !unmoved(before[j - 1], after[j - 1]) { old = before[j - 1].at + (t - after[j - 1].at) * before[j - 1].len / after[j - 1].len }
+        } else {
+            let left = j > 0
+            let right = j < n
+            let nearer_left = left && (!right || t < (after[j - 1].end() + after[j].at) / 2.0)
+            if nearer_left {
+                old = t - after[j - 1].end() + before[j - 1].end()
+                if right { old = least(old, before[j].at) }
+            } else if right {
+                old = t - after[j].at + before[j].at
+                old = most(old, if left { before[j - 1].end() } else { 0.0 })
+            }
+        }
+        if (old - t).abs() > 0.000000001 { out[k] = Point { t, v: sample(c, old) } }
+    }
+    out
+}
+
+/// What happens to the pitch line under a note.
+priv enum Bend { Up(f64), Flat, True }
+
+/// Changes the line under some notes: up by `semis`, or onto the note itself. Joins stay smooth.
+priv fn reshape(c: Vec<Point>, s: Vec<Span>, on: Vec<u64>, how: Bend) -> Vec<Point> {
+    let out = c.clone()
+    if s.is_empty() || c.len() < 2 { return out }
+    reach(mut out, s[s.len() - 1].end())
+    let base = out.clone()
+    for i in 0..s.len() {
+        if !on.contains(s[i].id) { continue }
+        let n = s[i]
+        let lead: f64 = 0.2
+        let lead_ramp: f64 = 0.0
+        if i > 0 {
+            let gap = n.at - s[i - 1].end()
+            if gap < TOUCH {
+                lead = 0.0
+                lead_ramp = least(0.02, least(s[i - 1].len / 4.0, n.len / 4.0))
+            } else { lead = least(0.2, gap / 2.0) }
+        }
+        let tail: f64 = 0.2
+        let tail_ramp: f64 = 0.0
+        if i + 1 < s.len() {
+            let gap = s[i + 1].at - n.end()
+            if gap < TOUCH {
+                tail = 0.0
+                tail_ramp = least(0.02, least(s[i + 1].len / 4.0, n.len / 4.0))
+            } else { tail = least(0.2, gap / 2.0) }
+        }
+        let a = n.at - lead
+        let b = n.end() + tail
+        let k = lower(out, a - lead_ramp)
+        while k < out.len() && out[k].t <= b + tail_ramp {
+            let w = risen(out[k].t, a, lead_ramp) * (1.0 - risen(out[k].t, b, tail_ramp))
+            let off = base[k].v - n.midi
+            let goal = match how {
+                .Up(by) => base[k].v + by
+                .Flat => n.midi
+                // Small movement is singing and stays; the further it runs off, the less of it is left.
+                .True => n.midi + off * (0.0 - (off / 0.8) * (off / 0.8)).exp()
+            }
+            out[k].v += w * (goal - base[k].v)
+            k += 1
+        }
+    }
+    out
+}
+
+priv fn risen(t: f64, edge: f64, ramp: f64) -> f64 { if ramp > 0.0 { smooth((t - edge + ramp) / (2.0 * ramp)) } else if t >= edge { 1.0 } else { 0.0 } }
+
+// Edits
+
+priv fn transposed(p: Page, on: Vec<u64>, semis: f64) -> Page {
+    let s = spans(p)
+    let after = s.clone()
+    for i in 0..s.len() { if on.contains(s[i].id) { after[i].midi += semis } }
+    let out = p.clone()
+    place(mut out, after)
+    out.curve = reshape(p.curve, s, on, .Up(semis))
+    out
+}
+
+priv fn flattened(p: Page, on: Vec<u64>) -> Page {
+    let out = p.clone()
+    out.curve = reshape(p.curve, spans(p), on, .Flat)
+    out
+}
+
+/// Brings the line back to the notes where it runs off, and keeps his small movements.
+priv fn tuned(p: Page, on: Vec<u64>) -> Page {
+    let out = p.clone()
+    out.curve = reshape(p.curve, spans(p), on, .True)
+    out
+}
+
+/// Slides notes in time. Whatever they run into gets shorter, never shorter than MIN.
+priv fn slid(p: Page, on: Vec<u64>, by: f64) -> Page {
+    let s = spans(p)
+    let n = s.len()
+    let dt = by
+    for i in 0..n {
+        if !on.contains(s[i].id) { continue }
+        if i == 0 { dt = most(dt, p.start - s[i].at) } else if !on.contains(s[i - 1].id) { dt = most(dt, s[i - 1].at + least(MIN, s[i - 1].len) - s[i].at) }
+        if i + 1 < n && !on.contains(s[i + 1].id) { dt = least(dt, s[i + 1].end() - least(MIN, s[i + 1].len) - s[i].end()) }
+    }
+    let out = p.clone()
+    if dt == 0.0 { return out }
+    let after = s.clone()
+    for i in 0..n {
+        if on.contains(s[i].id) {
+            after[i].at += dt
+            continue
+        }
+        let a = if i > 0 && on.contains(s[i - 1].id) { most(s[i].at, s[i - 1].end() + dt) } else { s[i].at }
+        let b = if i + 1 < n && on.contains(s[i + 1].id) { least(s[i].end(), s[i + 1].at + dt) } else { s[i].end() }
+        if a != s[i].at || b != s[i].end() {
+            after[i].at = a
+            after[i].len = b - a
+        }
+    }
+    place(mut out, after)
+    out.curve = carry(p.curve, s, after)
+    out
+}
+
+/// Drags one end of a note. With `both`, a neighbour that touches it follows.
+priv fn stretched(p: Page, id: u64, right: bool, dt: f64, both: bool) -> Page {
+    let s = spans(p)
+    let i = s.find_index { (x: Span) -> bool => x.id == id } ?? return p.clone()
+    let after = s.clone()
+    let x = s[i]
+    if right {
+        let more = i + 1 < s.len()
+        let limit = if more { s[i + 1].end() - least(MIN, s[i + 1].len) } else { std.f64.INFINITY }
+        let e = clamp(x.end() + dt, x.at + least(MIN, x.len), limit)
+        after[i].len = e - x.at
+        if more && (e > s[i + 1].at || (both && touching(x, s[i + 1]))) {
+            after[i + 1].at = e
+            after[i + 1].len = s[i + 1].end() - e
+        }
+    } else {
+        let limit = if i > 0 { s[i - 1].at + least(MIN, s[i - 1].len) } else { p.start }
+        let a = clamp(x.at + dt, limit, x.end() - least(MIN, x.len))
+        after[i].at = a
+        after[i].len = x.end() - a
+        if i > 0 && (a < s[i - 1].end() || (both && touching(s[i - 1], x))) { after[i - 1].len = a - s[i - 1].at }
+    }
+    let out = p.clone()
+    place(mut out, after)
+    out.curve = carry(p.curve, s, after)
+    out
+}
+
+priv fn without(p: Page, gone: Vec<u64>) -> Page {
+    let out = p.clone()
+    out.entries.retain { (e: Entry) -> bool => !gone.contains(e.id) }
+    out
+}
+
+priv fn put_words(mut n: Tone, x: Spoken) {
+    n.sounds = x.sounds.clone()
+    n.label = x.label.clone()
+    n.comment = if x.label == x.sounds { "" } else { "\"${x.label}\"" }
+    look(mut n)
+}
+
+/// The two halves of a syllable: everything up to the vowel, then the vowel held and what follows.
+priv fn halves(n: Tone) -> (str, str) {
+    if n.held && n.coda == 0 { return ("-", "-") }
+    let g = glyphs(n.sounds)
+    let k = g.len()
+    if k > 1 && !n.sounds.contains(" ") && among("|ん|ン|っ|ッ|", g[k - 1]) {
+        let head = ""
+        for i in 0..k - 1 { head.push(g[i]) }
+        return (head, if among("|ん|ン|", g[k - 1]) { g[k - 1].clone() } else { "- ${g[k - 1]}" })
+    }
+    let w = std.text.split_whitespace(n.sounds)
+    if n.coda > 0 && w.len() > n.coda { return (joined_words(w, 0, w.len() - n.coda), "- ${joined_words(w, w.len() - n.coda, w.len())}") }
+    (n.sounds.clone(), "-")
+}
+
+/// Cuts a note in two at `cut`. The new half gets the id `fresh`.
+priv fn split_note(p: Page, id: u64, cut: f64, fresh: u64) -> Page {
+    let out = p.clone()
+    let k = out.entries.find_index { (e: Entry) -> bool => e.id == id } ?? return out
+    let at = out.entries[k].at
+    let .Note(n) = p.entries[k].what else { return out }
+    let (a, b) = halves(n)
+    let left = n.clone()
+    if a != n.sounds {
+        left.sounds = a
+        look(mut left)
+        if n.label != n.sounds { left.comment = "\"${n.label}\"" } else { left.label = left.sounds.clone() }
+    }
+    left.len = cut - at
+    let right = n.clone()
+    put_words(mut right, Spoken { sounds: b.clone(), label: b })
+    right.len = at + n.len - cut
+    right.crack = .None
+    out.entries[k].what = .Note(left)
+    out.entries.push(Entry { id: fresh, at: cut, what: .Note(right) })
+    out
+}

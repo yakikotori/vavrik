@@ -1,0 +1,77 @@
+namespace vavrik
+
+priv fn page() -> Page {
+    let p = Page { name: "lead", start: 0.35, beat: 0.6, late: 0.0, gain: 0.0, pan: 0.0, entries: [], curve: [] }
+    let notes: [[f64; 3]; 4] = [[0.5, 0.4, 57.0], [0.9, 0.4, 59.0], [1.5, 0.5, 60.0], [2.4, 0.2, 55.0]]
+    for i in 0..4u64 { p.entries.push(Entry { id: i + 1, at: notes[i][0], what: .Note(Tone { len: notes[i][1], midi: notes[i][2], sounds: "か" }) }) }
+    p.entries.push(Entry { id: 9, at: 1.4, what: .Mic { kind: "bump" } })
+    for i in 0..600u64 {
+        let t = i.to_f64() * 0.005
+        p.curve.push(Point { t, v: if t < 0.9 { 57.0 } else if t < 1.4 { 59.0 } else if t < 2.2 { 60.0 } else { 55.0 } })
+    }
+    p
+}
+
+test "a higher note takes its pitch line along and nobody else's" {
+    let p = transposed(page(), [2], 3.0)
+    assert spans(p)[1].midi == 62.0 && spans(p)[0].midi == 57.0
+    assert (sample(p.curve, 1.1) - 62.0).abs() < 0.0001
+    assert sample(p.curve, 0.7) == 57.0 && sample(p.curve, 1.8) == 60.0
+}
+
+test "a moved note pushes its neighbours but never swallows them" {
+    let p = slid(page(), [2], 10.0)
+    let s = spans(p)
+    assert (s[1].end() - s[2].at).abs() < 0.000001 && (s[2].len - MIN).abs() < 0.000001 && s[3].at == 2.4
+    assert (sample(p.curve, s[1].at + 0.2) - 59.0).abs() < 0.0001
+    let back = spans(slid(page(), [1], -5.0))
+    assert (back[0].at - 0.35).abs() < 0.000001
+}
+
+test "stretching an end moves the join when asked" {
+    let one = spans(stretched(page(), 1, true, -0.1, false))
+    assert (one[0].len - 0.3).abs() < 0.000001 && one[1].at == 0.9
+    let both = spans(stretched(page(), 1, true, -0.1, true))
+    assert (both[1].at - 0.8).abs() < 0.000001 && (both[1].end() - 1.3).abs() < 0.000001
+    let left = spans(stretched(page(), 2, false, -0.1, false))
+    assert (left[0].len - 0.3).abs() < 0.000001 && (left[1].len - 0.5).abs() < 0.000001
+}
+
+test "mic noises never end up inside a note" {
+    let p = slid(page(), [3], -0.15)
+    for e in p.entries { if e.what is .Mic { kind: _ } { assert (e.at - 1.35).abs() < 0.000001 } }
+}
+
+test "a flat note has a flat line" {
+    let c = page()
+    for k in 0..c.curve.len() { c.curve[k].v += 0.3 * (c.curve[k].t * 30.0).sin() }
+    let p = flattened(c, [3])
+    for x in p.curve { if x.t > 1.51 && x.t < 1.99 { assert (x.v - 60.0).abs() < 0.000001 } }
+}
+
+test "a split syllable is held, and its ending moves to the second half" {
+    let p = page()
+    if p.entries[2].what is .Note(n) {
+        let m = n.clone()
+        put_words(mut m, Spoken { sounds: "F R AA G", label: "frog" })
+        p.entries[2].what = .Note(m)
+    }
+    let q = split_note(p, 3, 1.7, 20)
+    let s = spans(q)
+    assert s.len() == 5 && (s[2].len - 0.2).abs() < 0.000001 && (s[3].len - 0.3).abs() < 0.000001
+    if q.entries[s[2].k].what is .Note(a) { assert a.sounds == "F R AA" && a.label == "frog" }
+    if q.entries[s[3].k].what is .Note(b) { assert b.sounds == "- G" && b.wrong == "" }
+    assert wrong_with(q, s, 3) == ""
+}
+
+test "tuning brings back a line that runs off and leaves small movement alone" {
+    let c: Vec<Point> = []
+    for i in 0..400u64 {
+        let t = 0.35 + i.to_f64() * 0.005
+        c.push(Point { t, v: if t < 1.35 { 45.15 } else { 38.0 } })
+    }
+    let n = Span { id: 7, k: 0, at: 0.35, len: 1.9, midi: 45.0 }
+    let q = reshape(c, [n], [7], .True)
+    assert (sample(q, 0.8) - 45.15).abs() < 0.02
+    assert (sample(q, 1.9) - 45.0).abs() < 0.02
+}
