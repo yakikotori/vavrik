@@ -285,3 +285,15 @@ test "a stressed word keeps its first t, and little keeps its tap" {
     tap_ts(mut song)
     assert song.notes[1].onset[0].name == "T" && song.notes[3].onset[0].name == "D"
 }
+
+/// How loud a held note is above 13 kHz, where only noise can be, in decibels.
+priv fn lamp_in(flesh: f64) -> f64 fails { Unreadable } {
+    let x = fleshed(flesh, "C3 1.0 あ\n")?.sound
+    let whole = split_pairs(x, x.len())
+    let top = still(whole, .High, 4, 13000.0, 0.0)
+    level_of(middle(top), 0.6, 1.1) - level_of(middle(whole), 0.6, 1.1)
+}
+
+test "no air buzzes along with a held note" {
+    assert lamp_in(1.0)? < lamp_in(0.0)? - 8.0 && lamp_in(1.0)? < -50.0
+}
