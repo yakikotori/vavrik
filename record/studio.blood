@@ -1,0 +1,396 @@
+namespace vavrik
+
+// A record producer's tools for his takes.
+
+/// How a finished vocal is spread is measured in these bands.
+priv const EDGES: [f64; 14] = [90.0, 180.0, 300.0, 450.0, 700.0, 1000.0, 1500.0, 2200.0, 3200.0, 4500.0, 6300.0, 9000.0, 12500.0, 17000.0]
+
+pub fn Stereo.len(y: Stereo) -> u64 { y.l.len() }
+
+/// Changes both channels, sample by sample.
+priv fn each_way(y: Stereo, f: |u64, f64| -> f64) -> Stereo {
+    let o = Stereo { l: Vec.with_capacity(y.len()), r: Vec.with_capacity(y.len()) }
+    for i in 0..y.len() {
+        o.l.push(f(i, y.l[i].to_f64()).to_f32())
+        o.r.push(f(i, y.r[i].to_f64()).to_f32())
+    }
+    o
+}
+
+/// Puts two sounds together, sample by sample.
+priv fn both_ways(a: Stereo, b: Stereo, f: |u64, f64, f64| -> f64) -> Stereo {
+    let o = Stereo { l: Vec.with_capacity(a.len()), r: Vec.with_capacity(a.len()) }
+    for i in 0..a.len() {
+        o.l.push(f(i, a.l[i].to_f64(), b.l[i].to_f64()).to_f32())
+        o.r.push(f(i, a.r[i].to_f64(), b.r[i].to_f64()).to_f32())
+    }
+    o
+}
+
+priv fn times_line(y: Stereo, g: Vec<f32>) -> Stereo { each_way(y) { i, v => v * g[i].to_f64() } }
+
+priv fn changed(x: Vec<f32>, f: |f64| -> f64) -> Vec<f32> {
+    let o = Vec.with_capacity<f32>(x.len())
+    for v in x { o.push(f(v.to_f64()).to_f32()) }
+    o
+}
+
+priv fn middle(y: Stereo) -> Vec<f32> {
+    let o = Vec.with_capacity<f32>(y.len())
+    for i in 0..y.len() { o.push(((y.l[i].to_f64() + y.r[i].to_f64()) / 2.0).to_f32()) }
+    o
+}
+
+priv fn samples_in(seconds: f64) -> u64 { std.num.max((seconds * RATE + 0.0000001).to_u64(), 1) }
+
+/// How loud it is from moment to moment.
+priv fn envelope(y: Stereo, seconds: f64) -> Vec<f32> {
+    let p = Vec.with_capacity<f32>(y.len())
+    for i in 0..y.len() {
+        let a = y.l[i].to_f64()
+        let b = y.r[i].to_f64()
+        p.push(((a * a + b * b) / 2.0).to_f32())
+    }
+    changed(averaged(p, samples_in(seconds))) { v => most(v, 0.00000000000001).sqrt() }
+}
+
+/// Where he is singing at all.
+priv fn singing(y: Stereo) -> Vec<bool> {
+    let e = envelope(y, 0.05)
+    let floor_at = percentile(e, 99.0) * 0.08
+    let o = Vec.with_capacity<bool>(e.len())
+    for v in e { o.push(v.to_f64() > floor_at) }
+    o
+}
+
+priv fn kept_where(x: Vec<f32>, on: Vec<bool>) -> Vec<f32> {
+    let o: Vec<f32> = []
+    for i in 0..x.len() { if on[i] { o.push(x[i]) } }
+    o
+}
+
+/// His loudness while he sings.
+priv fn sung_level(y: Stereo) -> f64 {
+    let on = singing(y)
+    let sum = 0.0
+    let n: u64 = 0
+    for i in 0..y.len() {
+        if !on[i] { continue }
+        let a = y.l[i].to_f64()
+        let b = y.r[i].to_f64()
+        sum += a * a + b * b
+        n += 2
+    }
+    (sum / std.num.max(n, 1).to_f64()).sqrt()
+}
+
+/// How much of the voice lies in each band, in dB of the whole.
+priv fn bands(y: Stereo) -> Vec<f64> {
+    let x = kept_where(middle(y), singing(y))
+    let n: u64 = 8192
+    let f = Fft.new(n)
+    let power: Vec<f64> = Vec.filled(n / 2 + 1, 0.0)
+    let at: u64 = 0
+    while at + n <= x.len() {
+        let mean = 0.0
+        for i in 0..n { mean += x[at + i].to_f64() }
+        mean = mean / n.to_f64()
+        let re = Vec.with_capacity<f64>(n)
+        let im: Vec<f64> = Vec.filled(n, 0.0)
+        for i in 0..n { re.push((x[at + i].to_f64() - mean) * (0.5 - 0.5 * (2.0 * PI * i.to_f64() / n.to_f64()).cos())) }
+        f.run(mut re, mut im)
+        for i in 0..n / 2 + 1 { power[i] += re[i] * re[i] + im[i] * im[i] }
+        at += n / 2
+    }
+    let total = 0.0
+    let part: Vec<f64> = Vec.filled(13, 0.0)
+    for i in 0..n / 2 + 1 {
+        let hz = i.to_f64() * RATE / n.to_f64()
+        if hz > EDGES[0] && hz < EDGES[13] { total += power[i] }
+        for k in 0..13u64 { if hz >= EDGES[k] && hz < EDGES[k + 1] { part[k] += power[i] } }
+    }
+    for k in 0..13u64 { part[k] = 10.0 * (part[k] / total + 0.000000001).log10() }
+    part
+}
+
+/// The line through the points, flat beyond its ends.
+priv fn along(xs: Vec<f64>, ys: Vec<f64>, x: f64) -> f64 {
+    if x <= xs[0] { return ys[0] }
+    for i in 1..xs.len() { if x < xs[i] { return lerp(ys[i - 1], ys[i], (x - xs[i - 1]) / (xs[i] - xs[i - 1])) } }
+    ys[ys.len() - 1]
+}
+
+priv fn band_centres() -> Vec<f64> {
+    let c: Vec<f64> = []
+    for k in 0..13u64 { c.push((EDGES[k] * EDGES[k + 1]).sqrt()) }
+    c
+}
+
+/// Raises and lowers the bands by `g` dB, without moving anything in time.
+priv fn equalised(y: Stereo, g: Vec<f64>) -> Stereo {
+    let xs: Vec<f64> = []
+    for c in band_centres() { xs.push(c.ln()) }
+    let raw: Vec<f64> = []
+    for i in 0..2049u64 { raw.push(along(xs, g, most(i.to_f64() * RATE / 4096.0, 20.0).ln())) }
+    let hann: Vec<f64> = []
+    let sum = 0.0
+    for i in 0..25u64 {
+        hann.push(0.5 - 0.5 * (2.0 * PI * i.to_f64() / 24.0).cos())
+        sum += hann[i]
+    }
+    let re: Vec<f64> = Vec.filled(4096, 0.0)
+    let im: Vec<f64> = Vec.filled(4096, 0.0)
+    for i in 0..2049u64 {
+        let h = 0.0
+        for k in 0..25u64 { h += hann[k] / sum * raw[std.num.clamp(i.to_i64() + k.to_i64() - 12, 0, 2048).to_u64()] }
+        let size = from_db(h)
+        let turn = -1023.0 * PI * i.to_f64() / 2048.0
+        re[i] = size * turn.cos()
+        im[i] = size * turn.sin()
+        if i > 0 && i < 2048 {
+            re[4096 - i] = re[i]
+            im[4096 - i] = -im[i]
+        }
+    }
+    im[2048] = 0.0
+    Fft.new(4096).back(mut re, mut im)
+    let k: Vec<f64> = []
+    for i in 0..2047u64 { k.push(re[i] * (0.54 - 0.46 * (2.0 * PI * i.to_f64() / 2046.0).cos())) }
+    Stereo { l: convolved(y.l, k, 1023), r: convolved(y.r, k, 1023) }
+}
+
+/// Moves his tone towards the target; between 2.2 and 5 kHz, where ears hurt, by at most 2 dB.
+priv fn toned(y: Stereo, target: Vec<f64>, amount: f64) -> Stereo {
+    let c = band_centres()
+    let g: Vec<f64> = Vec.filled(13, 0.0)
+    for turn in 0..3u64 {
+        let now = if turn == 0 { bands(y) } else { bands(equalised(y, g)) }
+        for k in 0..13u64 {
+            g[k] = clamp(g[k] + (target[k] - now[k]) * amount * 0.8, -7.0, 7.0)
+            // The singer he is matched to may be far brighter. Where ears hurt first he is only ever turned down.
+            if c[k] > 1900.0 { g[k] = least(g[k], if c[k] < 5200.0 { 0.0 } else { 1.0 }) }
+        }
+    }
+    equalised(y, g)
+}
+
+/// A compressor; `over` is in dB against his own sung loudness.
+priv fn squeezed(y: Stereo, ratio: f64, over: f64, fast: f64, slow: f64) -> Stereo {
+    let own = sung_level(y)
+    let g = changed(envelope(y, fast)) { e => -most(0.0, 20.0 * (e / own + 0.000001).log10() - over) * (1.0 - 1.0 / ratio) }
+    let slower = averaged(g, samples_in(slow))
+    for i in 0..g.len() { if slower[i] < g[i] { g[i] = slower[i] } }
+    times_line(y, changed(averaged(g, samples_in(0.004))) { v => from_db(v) })
+}
+
+/// Quiet syllables come up, silence stays silent.
+priv fn lifted(y: Stereo, amount: f64) -> Stereo {
+    let e = envelope(y, 0.07)
+    let r = percentile(kept_where(e, singing(y)), 65.0)
+    times_line(y, averaged(changed(e) { v => std.f64.pow(clamp(r / most(v, r * 0.12), 0.6, 3.0), amount) * clamp(v / (r * 0.05), 0.0, 1.0) }, samples_in(0.03)))
+}
+
+/// Tape-like: even and odd overtones, made at four times the rate so nothing folds back.
+priv fn warmed(y: Stereo) -> Stereo {
+    let drive = 1.6
+    let mix = 0.35
+    let s = sung_level(y)
+    let soft = filtered(y, .Low, 1, 5000.0, 0.0)
+    let up = quarter(4.0)
+    let down = quarter(1.0)
+    let k = 0.35 * drive / s
+    let bent = Stereo { l: bent_one(soft.l, k, up, down), r: bent_one(soft.r, k, up, down) }
+    both_ways(y, filtered(bent, .High, 1, 90.0, 0.0)) { _i, a, b => a * (1.0 - mix) + b * mix }
+}
+
+priv fn bent_one(x: Vec<f32>, k: f64, up: Vec<f64>, down: Vec<f64>) -> Vec<f32> {
+    let rest_at = (0.18f64).tanh()
+    // The last 81 fine samples, in a ring.
+    let ring: Vec<f64> = Vec.filled(81, 0.0)
+    let o = Vec.with_capacity<f32>(x.len())
+    let m: i64 = -40
+    for i in 0..x.len() {
+        let end = 4 * i.to_i64() + 40
+        while m <= end {
+            ring[(m + 40).to_u64() % 81] = if m < 0 || m >= 4 * x.len().to_i64() { 0.0 } else { (finer(x, up, m) * k + 0.18).tanh() - rest_at }
+            m += 1
+        }
+        let sum = 0.0
+        for t in 0..81u64 { sum += down[t] * ring[(4 * i + 80 - t) % 81] }
+        o.push((sum / k).to_f32())
+    }
+    o
+}
+
+/// Turns a band down only where it jumps out.
+priv fn calmed(y: Stereo, lo: f64, hi: f64, part: f64, depth: f64) -> Stereo {
+    let b = still(y, .Band, 1, lo, hi)
+    let h = envelope(b, 0.012)
+    let limit = percentile(kept_where(h, singing(y)), part)
+    let g = averaged(changed(h) { v => least(1.0, limit / most(v, 0.000000001)) }, samples_in(0.004))
+    both_ways(y, b) { i, a, c => a - c * (1.0 - g[i].to_f64()) * depth }
+}
+
+/// Bell-shaped random numbers.
+priv fn bell(mut r: Rng) -> f64 {
+    let a = (r.next() + 1.0) / 2.0
+    let b = r.next()
+    (-2.0 * most(a, 0.000000000001).ln()).sqrt() * (PI * b).cos()
+}
+
+/// The ring of a metal plate, `seconds` long, starting `wait` seconds after the sound.
+priv fn plated(y: Stereo, seconds: f64, wait: f64, seed: u64) -> Stereo {
+    let r = Rng.new(seed)
+    let n = (seconds * 1.2 * RATE).to_u64()
+    let e = Stereo { l: Vec.filled(n, 0.0f32), r: Vec.filled(n, 0.0f32) }
+    let layers: [(f64, f64, f64); 3] = [(200.0, 1200.0, 1.0), (1200.0, 4000.0, 0.85), (4000.0, 11000.0, 0.5)]
+    for (lo, hi, k) in layers {
+        let noise = Stereo { l: [], r: [] }
+        for _ in 0..n {
+            noise.l.push(bell(mut r).to_f32())
+            noise.r.push(bell(mut r).to_f32())
+        }
+        e = both_ways(e, filtered(noise, .Band, 2, lo, hi)) { i, a, b =>
+            let t = i.to_f64() / RATE
+            a + b * (-6.9 * t / (seconds * k)).exp()
+        }
+    }
+    let rise = each_way(e) { i, v => v * least(1.0, i.to_f64() / RATE / 0.012) }
+    let x = middle(filtered(filtered(y, .High, 2, 300.0, 0.0), .Low, 2, 9000.0, 0.0))
+    let late = (wait * RATE).to_u64()
+    let moved: Vec<f32> = Vec.filled(x.len(), 0.0f32)
+    for i in late..x.len() { moved[i] = x[i - late] }
+    Stereo { l: convolved(moved, evenly(rise.l), 0), r: convolved(moved, evenly(rise.r), 0) }
+}
+
+priv fn evenly(x: Vec<f32>) -> Vec<f64> {
+    let sum = 0.0
+    for v in x { sum += v.to_f64() * v.to_f64() }
+    let o = widen(x)
+    for i in 0..o.len() { o[i] = o[i] / sum.sqrt() }
+    o
+}
+
+/// Four echoes on the beat, from side to side.
+priv fn echoed(y: Stereo, beat: f64) -> Stereo {
+    let x = middle(filtered(filtered(y, .High, 2, 450.0, 0.0), .Low, 2, 4500.0, 0.0))
+    let d = (beat * RATE).to_u64()
+    let o = Stereo { l: Vec.filled(x.len(), 0.0f32), r: Vec.filled(x.len(), 0.0f32) }
+    let g = 1.0
+    for k in 1..5u64 {
+        for i in k * d..x.len() {
+            let v = x[i - k * d].to_f64() * g
+            o.l[i] = (o.l[i].to_f64() + v * (if k % 2 == 0 { 1.0 } else { 0.35 })).to_f32()
+            o.r[i] = (o.r[i].to_f64() + v * (if k % 2 == 1 { 1.0 } else { 0.35 })).to_f32()
+        }
+        g *= 0.35
+    }
+    o
+}
+
+/// Keeps every peak, also those between the samples, under 0.84. Returns how far it had to hold, in dB.
+priv fn under_ceiling(x: Stereo) -> (Stereo, f64) {
+    let h = quarter(4.0)
+    let peak = Vec.with_capacity<f32>(x.len())
+    for i in 0..x.len() {
+        let p = 0.0
+        for m in 4 * i.to_i64()..4 * i.to_i64() + 4 { p = most(p, most(finer(x.l, h, m).abs(), finer(x.r, h, m).abs())) }
+        peak.push(p.to_f32())
+    }
+    let w = samples_in(0.004)
+    let g = changed(highest(peak, 2 * w + 1)) { p => least(1.0, 0.84 / most(p, 0.000000001)) }
+    let low = 1.0
+    for v in g { low = least(low, v.to_f64()) }
+    (times_line(x, averaged(g, w)), 20.0 * low.log10())
+}
+
+/// When one overtone rings out above its neighbours it is turned down, moment by moment.
+priv fn smooth_rings(y: Stereo) -> Stereo {
+    let size: u64 = 2048
+    let hop: u64 = 512
+    let n = y.len()
+    let f = Fft.new(size)
+    let hann: Vec<f64> = []
+    for i in 0..size { hann.push(0.5 - 0.5 * (2.0 * PI * i.to_f64() / size.to_f64()).cos()) }
+    // The bins that count, and 160 steps of equal pitch across them.
+    let first: u64 = 7
+    let last: u64 = 383
+    let pitch: Vec<f64> = []
+    for k in first..last + 1 { pitch.push((k.to_f64() * RATE / size.to_f64()).log2()) }
+    let count = pitch.len()
+    let gap = (pitch[count - 1] - pitch[0]) / 159.0
+    let near: Vec<u64> = []
+    let share: Vec<f64> = []
+    for i in 0..160u64 {
+        let g = pitch[0] + gap * i.to_f64()
+        let k: u64 = 0
+        while k < count - 1 && pitch[k] < g { k += 1 }
+        near.push(k)
+        share.push(clamp(least((g - (600.0f64).log2()) / 0.3, ((6000.0f64).log2() - g) / 0.3) + 0.5, 0.0, 1.0))
+    }
+    let wide = (1.3 / gap).to_u64()
+    let frames = (n + hop - 1) / hop + 1
+    let cuts = Vec.with_capacity<f32>(frames * 160)
+    let re: Vec<f64> = Vec.filled(size, 0.0)
+    let im: Vec<f64> = Vec.filled(size, 0.0)
+    for t in 0..frames {
+        frame_in(y, t, hann, mut re, mut im)
+        f.run(mut re, mut im)
+        let a: Vec<f32> = []
+        for k in first..last + 1 {
+            let u = Cx { re: re[k], im: im[k] }
+            let v = Cx { re: re[size - k], im: -im[size - k] }
+            a.push((20.0 * (most(u.plus(v).size(), u.less(v).size()) / 2.0 / 1024.0 + 0.0000001).log10()).to_f32())
+        }
+        let tips = highest(a, 21)
+        let top: Vec<f32> = []
+        for i in 0..160u64 { top.push(tips[near[i]]) }
+        let base = averaged(averaged(top, wide), wide)
+        for i in 0..160u64 { cuts.push((most(0.0, top[i].to_f64() - base[i].to_f64() - 5.0) * 0.7 * share[i]).to_f32()) }
+    }
+    let out_l: Vec<f64> = Vec.filled(n + 2 * size, 0.0)
+    let out_r: Vec<f64> = Vec.filled(n + 2 * size, 0.0)
+    let weight: Vec<f64> = Vec.filled(n + 2 * size, 0.0)
+    for t in 0..frames {
+        let before = if t == 0 { 0 } else { t - 1 }
+        let after = std.num.min(t + 1, frames - 1)
+        let cut: Vec<f64> = []
+        for i in 0..160u64 { cut.push((cuts[before * 160 + i].to_f64() + cuts[t * 160 + i].to_f64() + cuts[after * 160 + i].to_f64()) / 3.0) }
+        frame_in(y, t, hann, mut re, mut im)
+        f.run(mut re, mut im)
+        let j: u64 = 1
+        for k in 0..count {
+            while j < 159 && pitch[0] + gap * j.to_f64() < pitch[k] { j += 1 }
+            let u = (pitch[k] - pitch[0] - gap * (j - 1).to_f64()) / gap
+            let g = from_db(-(cut[j - 1] * (1.0 - u) + cut[j] * u))
+            let b = first + k
+            re[b] = re[b] * g
+            im[b] = im[b] * g
+            re[size - b] = re[size - b] * g
+            im[size - b] = im[size - b] * g
+        }
+        f.back(mut re, mut im)
+        for i in 0..size {
+            out_l[t * hop + i] += re[i] * hann[i]
+            out_r[t * hop + i] += im[i] * hann[i]
+            weight[t * hop + i] += hann[i] * hann[i]
+        }
+    }
+    let o = Stereo { l: Vec.with_capacity(n), r: Vec.with_capacity(n) }
+    for i in 0..n {
+        let w = most(weight[i + size / 2], 0.0000000001)
+        o.l.push((out_l[i + size / 2] / w).to_f32())
+        o.r.push((out_r[i + size / 2] / w).to_f32())
+    }
+    o
+}
+
+priv fn frame_in(y: Stereo, t: u64, hann: Vec<f64>, mut re: Vec<f64>, mut im: Vec<f64>) {
+    let half = hann.len() / 2
+    for i in 0..hann.len() {
+        let at = t * 512 + i
+        let on = at >= half && at - half < y.len()
+        re[i] = if on { y.l[at - half].to_f64() * hann[i] } else { 0.0 }
+        im[i] = if on { y.r[at - half].to_f64() * hann[i] } else { 0.0 }
+    }
+}

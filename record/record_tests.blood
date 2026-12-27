@@ -1,0 +1,74 @@
+namespace vavrik
+
+priv fn tone_at(hz: f64, n: u64) -> Vec<f32> {
+    let o: Vec<f32> = []
+    for i in 0..n { o.push((0.5 * (2.0 * PI * hz * i.to_f64() / RATE).sin()).to_f32()) }
+    o
+}
+
+priv fn loud(x: Vec<f32>) -> f64 {
+    let s = 0.0
+    for i in x.len() / 4..x.len() * 3 / 4 { s += x[i].to_f64() * x[i].to_f64() }
+    10.0 * (s / (x.len() / 2).to_f64()).log10()
+}
+
+test "filters are 3 dB down at their edges and leave the middle alone" {
+    let n: u64 = 24000
+    let whole = loud(tone_at(1000.0, n))
+    assert (loud(filter_one(tone_at(1000.0, n), butter(.Low, 2, 1000.0, 0.0))) - whole + 3.01).abs() < 0.05
+    assert (loud(filter_one(tone_at(1000.0, n), butter(.High, 4, 1000.0, 0.0))) - whole + 3.01).abs() < 0.05
+    assert (loud(filter_one(tone_at(700.0, n), butter(.Band, 3, 700.0, 5000.0))) - whole + 3.01).abs() < 0.05
+    assert (loud(filter_one(tone_at(1870.0, n), butter(.Band, 3, 700.0, 5000.0))) - whole).abs() < 0.05
+    assert (loud(still_one(tone_at(1000.0, n), butter(.Low, 1, 1000.0, 0.0))) - whole + 6.02).abs() < 0.05
+}
+
+test "a Fourier transform comes back, and long kernels only delay" {
+    let f = Fft.new(1024)
+    let re = widen(tone_at(440.0, 1024))
+    let im: Vec<f64> = Vec.filled(1024, 0.0)
+    let was = re.clone()
+    f.run(mut re, mut im)
+    f.back(mut re, mut im)
+    for i in 0..1024u64 { assert (re[i] - was[i]).abs() < 0.000000001 && im[i].abs() < 0.000000001 }
+    let k: Vec<f64> = Vec.filled(3000, 0.0)
+    k[2999] = 1.0
+    let x = tone_at(300.0, 30000)
+    let y = convolved(x, k, 2999)
+    for i in 0..27000u64 { assert (y[i] - x[i]).abs() < 0.000001 }
+}
+
+test "windows, percentiles and ceilings" {
+    let x: Vec<f32> = [3.0, 1.0, 4.0, 1.0, 5.0, 9.0, 2.0, 6.0]
+    assert highest(x, 3) == [3.0, 4.0, 4.0, 5.0, 9.0, 9.0, 9.0, 6.0]
+    assert (averaged(x, 3)[0].to_f64() - 7.0 / 3.0).abs() < 0.00001 && (averaged(x, 3)[7].to_f64() - 14.0 / 3.0).abs() < 0.00001
+    assert percentile(x, 50.0) == 3.5 && percentile(x, 100.0) == 9.0 && percentile(x, 0.0) == 1.0
+    let hot = changed(tone_at(500.0, 9000)) { v => v * 3.0 }
+    let (cool, held) = under_ceiling(Stereo { l: hot.clone(), r: hot })
+    assert held < -4.0
+    for v in cool.l { assert v.to_f64().abs() < 0.8401 }
+}
+
+test "a harmony is a third in the key, and doubles keep the words and the length" {
+    let keys: Vec<Point> = [Point { t: 0.0, v: 0.0 }]
+    assert third_from(57, 0.0, keys) == 3 && third_from(55, 0.0, keys) == 4 && third_from(60, 0.0, keys) == -3
+    let score = "% hi\ntempo 60\nR 0.5\nA3 0.4 か loud=0.70\nC4 0.6 き loud=0.50\n"
+    let c: Vec<Point> = []
+    for i in 0..400u64 { c.push(Point { t: i.to_f64() * 0.005, v: 57.0 }) }
+    let (same, line) = retaken(score, c, Drift { seed: 1, cents: 0.0, ms: 0.0, softer: 1.0 }) { _h, _t => 0 }?
+    assert same == "% hi\ntempo 60\nR 0.5000\nA3 0.4000 か loud=0.70\nC4 0.6000 き loud=0.50\n" && line[100].v == 57.0
+    let (moved, high) = retaken(score, c, Drift { seed: 4, cents: 5.0, ms: 5.0, softer: 0.8 }) { h, t => third_from(h, t, keys) }?
+    assert moved.contains("C4") && moved.contains("loud=0.56") && moved.contains("A3 ") && (high[200].v - 60.0).abs() < 0.4
+}
+
+test "guides and wishes are read, and mistakes are named" {
+    let w = parse_wishes("bpm 160\nall hp 70\neach over 6.5\nverse 3 over 7.2 wide 0.1\n")?
+    assert w.bpm == 160.0 && w.song("hp", 1.0) == 70.0 && w.verse(3, "over", 7.0) == 7.2 && w.verse(2, "over", 7.0) == 6.5 && w.verse(2, "body", 4.0) == 4.0
+    let why = ""
+    let _ = parse_wishes("all loudnes 3\n") catch {
+        Unreadable { why: w } => {
+            why = w
+            parse_wishes("")?
+        }
+    }
+    assert why.contains("loudnes")
+}

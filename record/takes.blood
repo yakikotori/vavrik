@@ -1,0 +1,183 @@
+namespace vavrik
+
+// Sings a song's parts apart: the lead, two honest doubles with their own small drift, a harmony and an octave below.
+
+/// Slow random wandering around zero, `size` deep, with a new turn every `step` points.
+priv fn wander(n: u64, seed: u64, step: u64, size: f64) -> Vec<f64> {
+    let r = Rng.new(seed * 7919 + 1)
+    let k: Vec<f64> = [0.0]
+    for i in 0..n / step + 2 { k.push(k[i] + bell(mut r)) }
+    let flat: Vec<f64> = []
+    let sum = 0.0
+    for i in 0..k.len() {
+        let mean = 0.0
+        for j in 0..31u64 { mean += k[std.num.clamp(i.to_i64() + j.to_i64() - 15, 0, k.len().to_i64() - 1).to_u64()] / 31.0 }
+        flat.push(k[i] - mean)
+        sum += flat[i] * flat[i]
+    }
+    let g = size / most((sum / k.len().to_f64()).sqrt(), 0.000000001)
+    let o = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let a = i / step
+        o.push(g * lerp(flat[a], flat[a + 1], (i % step).to_f64() / step.to_f64()))
+    }
+    o
+}
+
+/// The song's keys: from which second, and which key, 0 for C up to 11 for B.
+priv fn parse_keys(text: str) -> Vec<Point> fails { Unreadable } {
+    let o = read_curve(text)?
+    if o.is_empty() { o.push(Point { t: 0.0, v: 0.0 }) }
+    o
+}
+
+/// Semitones from a note to the third above it in the key. The highest ones only whistle, so there it goes below.
+priv fn third_from(h: i64, t: f64, keys: Vec<Point>) -> i64 {
+    let key = keys[0].v
+    for k in keys { if k.t <= t { key = k.v } }
+    let scale: Vec<i64> = []
+    let steps: Vec<i64> = [0, 2, 4, 5, 7, 9, 11]
+    for m in 20..110i64 { if steps.contains(wrapped(m - key.to_i64(), 12)) { scale.push(m) } }
+    let i: u64 = 0
+    for k in 0..scale.len() { if (scale[k] - h).abs() < (scale[i] - h).abs() { i = k } }
+    (if scale[i + 2] <= 61 { scale[i + 2] } else { scale[i - 2] }) - h
+}
+
+/// How a take differs from the lead.
+@derive(Copy)
+pub struct Drift { seed: u64, cents: f64, ms: f64, softer: f64 }
+
+/// Rewrites the lead for another take: a little early or late, a little sharp or flat, and moved by `move_by` semitones.
+priv fn retaken(score: str, curve: Vec<Point>, d: Drift, move_by: |i64, f64| -> i64) -> (str, Vec<Point>) fails { Unreadable } {
+    let r = Rng.new(d.seed * 104729 + 3)
+    let out = ""
+    let c = curve.clone()
+    let from = 0.0
+    let start = 0.0
+    // What the score reader assumes when no tempo is given.
+    let beat = 0.6
+    for l in score.lines() {
+        let w = words_of(l)
+        if w.len() == 2 && w[0] == "tempo" { beat = 60.0 / decimal(w[1])? }
+        let pitch: Option<i64> = if w.len() > 1 { note_number(w[0]) } else { Option.None }
+        if w.len() < 2 || (pitch.is_none() && w[0] != "R") {
+            out.push("$l\n")
+            continue
+        }
+        let end = from + decimal(w[1])? * beat
+        let stop = most(end + clamp(bell(mut r) * d.ms / 1000.0, -0.02, 0.02), start + 0.03)
+        w[1] = fixed((stop - start) / beat, 4)
+        if pitch is .Some(h) {
+            let by = move_by(h, from + 0.35)
+            if by != 0 {
+                for i in 0..c.len() { if c[i].t - 0.35 >= from - 0.02 && c[i].t - 0.35 < end { c[i].v = curve[i].v + by.to_f64() } }
+                w[0] = pitch_name((h + by).to_f64())
+            }
+            for k in 2..w.len() { if d.softer < 1.0 && w[k].starts_with("loud=") { w[k] = "loud=${fixed(decimal(w[k][5..w[k].len()])? * d.softer, 2)}" } }
+        }
+        out.push("${joined_words(w, 0, w.len())}\n")
+        from = end
+        start = stop
+    }
+    let drift = wander(c.len(), d.seed, 40, d.cents / 100.0)
+    for i in 0..c.len() { c[i].v += drift[i] }
+    (out, c)
+}
+
+/// The MIDI number of a note name, if it is one.
+priv fn note_number(s: str) -> Option<i64> {
+    let cut: u64 = if s.len() > 1 && s.byte(1) == 0x23 { 2 } else { 1 }
+    if s.len() <= cut { return .None }
+    let name: view str = s[0..cut]
+    for i in 0..12u64 {
+        if NAMES[i] == name {
+            if some_number(s[cut..s.len()]) is .Some(o) { return .Some(i.to_i64() + 12 * o.to_i64() + 12) }
+        }
+    }
+    .None
+}
+
+/// Everything about the song a take needs.
+priv struct Session { score: str, curve: Vec<Point>, mix: Mix, keys: Vec<Point> }
+
+priv fn sing_part(s: Session, part: Part) -> Vec<Pair> fails { Unreadable } {
+    let d = match part {
+        .Lead => Drift { seed: 1, cents: 0.0, ms: 0.0, softer: 1.0 }
+        .Left => Drift { seed: 2, cents: 7.0, ms: 6.0, softer: 1.0 }
+        .Right => Drift { seed: 3, cents: 7.0, ms: 6.0, softer: 1.0 }
+        .Third => Drift { seed: 4, cents: 5.0, ms: 5.0, softer: 0.8 }
+        _ => Drift { seed: 5, cents: 5.0, ms: 5.0, softer: 0.8 }
+    }
+    let (score, curve) = retaken(s.score, s.curve, d) { h, t => if part == Part.Third { third_from(h, t + s.mix.offset, s.keys) } else if part == Part.Low { if h >= 52 { -12 } else { 0 } } else { 0 } }?
+    let song = parse_score(score)?
+    song.curve = curve
+    let m = s.mix.clone()
+    m.studio = .Some(1.0)
+    m.gentle = .None
+    m.clear = .None
+    m.tracks = [Track { name: "lead", voice: "m", pan: 0.0, gain: 1.0, late: 0.0 }]
+    let take = sing(song, voice_of(m.tracks[0], m)?)
+    let (voice, _) = mix_down(m, [take], [])
+    voice
+}
+
+/// Shouts and other lines of their own, sung together as the mix places them.
+priv fn sing_extra(dir: str, mix: Mix) -> Vec<Pair> needs { std.sys.Fs } fails { Unreadable, std.sys.IoError, std.Malformed } {
+    let m = mix.clone()
+    m.studio = .Some(1.0)
+    m.gentle = .None
+    m.clear = .None
+    m.ride = []
+    m.tracks.retain { (t: Track) -> bool => !among("|lead|above|below|", t.name) }
+    let takes: Vec<Take> = []
+    for t in m.tracks { takes.push(sing(load_song(dir, t.name)?, voice_of(t, m)?)) }
+    if takes.is_empty() { return [] }
+    let (voice, _) = mix_down(m, takes, [])
+    voice
+}
+
+/// Sings and mixes the whole record into the folder's `record` folder.
+priv fn make_record(dir: str, tell_me: |str| -> ()) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Unreadable, std.sys.IoError, std.Malformed } {
+    for name in ["record.txt", "guide.txt"] { if !std.sys.Fs.exists("$dir/$name")? { fail Unreadable { why: "This song has no $name yet, so it cannot be made into a record." } } }
+    let mix = parse_mix(std.sys.Fs.read_text("$dir/mix.txt")?)?
+    if mix.backing.is_empty() { fail Unreadable { why: "A record needs a backing in mix.txt." } }
+    let wishes = parse_wishes(std.sys.Fs.read_text("$dir/record.txt")?)?
+    let guide = parse_guide(std.sys.Fs.read_text("$dir/guide.txt")?)?
+    let keys = if std.sys.Fs.exists("$dir/harmony.txt")? { parse_keys(std.sys.Fs.read_text("$dir/harmony.txt")?)? } else { parse_keys("")? }
+    let s = Session { score: std.sys.Fs.read_text("$dir/lead.txt")?, curve: read_curve(std.sys.Fs.read_text("$dir/lead.curve")?)?, mix: mix.clone(), keys }
+    let back = wav_read(std.sys.Fs.read("$dir/${mix.backing}")?)?
+    tell_me("Singing the parts")
+    let extra = sing_extra(dir, mix)?
+    let parts: [Part; 5] = [.Lead, .Left, .Right, .Third, .Low]
+    let sung_parts: Vec<Vec<Pair>> = []
+    let got = std.tasks.par_map(parts) { p =>
+        let wrong = ""
+        let x = sing_part(s, p) catch {
+            Unreadable { why } => {
+                wrong = why
+                []
+            }
+        }
+        (x, wrong)
+    }
+    for (x, why) in got {
+        if why.len() > 0 { fail Unreadable { why: why.clone() } }
+        sung_parts.push(x.clone())
+    }
+    tell_me("Mixing")
+    let stems = Stems { lead: sung_parts[0].clone(), left: sung_parts[1].clone(), right: sung_parts[2].clone(), third: sung_parts[3].clone(), low: sung_parts[4].clone(), extra }
+    sung_parts.clear()
+    let r = produce(stems, back, s.curve, guide, wishes)
+    let to = "$dir/record"
+    std.sys.Fs.make_dir_all(to)?
+    std.sys.Fs.write("$to/voice.wav", wav_loose(r.voice))?
+    std.sys.Fs.write("$to/music.wav", wav_loose(r.music))?
+    std.sys.Fs.write("$to/mix.wav", wav_bytes(joined(r.mix)))?
+    r.notes
+}
+
+priv fn joined(y: Stereo) -> Vec<Pair> {
+    let o = Vec.with_capacity<Pair>(y.len())
+    for i in 0..y.len() { o.push(Pair { l: y.l[i].to_f64(), r: y.r[i].to_f64() }) }
+    o
+}

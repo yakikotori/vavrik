@@ -1,0 +1,377 @@
+namespace vavrik
+
+// The record producer's basic tools: Butterworth filters, moving windows and Fourier transforms at 48 kHz.
+
+priv const RATE: f64 = 48000.0
+
+/// Two channels, kept apart because every tool here works on one at a time.
+pub struct Stereo { l: Vec<f32>, r: Vec<f32> }
+
+@derive(Copy)
+pub struct Section { b0: f64, b1: f64, b2: f64, a1: f64, a2: f64 }
+
+@derive(Copy)
+pub struct Cx { re: f64, im: f64 }
+
+pub fn Cx.plus(a: Cx, b: Cx) -> Cx { Cx { re: a.re + b.re, im: a.im + b.im } }
+pub fn Cx.less(a: Cx, b: Cx) -> Cx { Cx { re: a.re - b.re, im: a.im - b.im } }
+pub fn Cx.times(a: Cx, b: Cx) -> Cx { Cx { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re } }
+pub fn Cx.over(a: Cx, b: Cx) -> Cx {
+    let d = b.re * b.re + b.im * b.im
+    Cx { re: (a.re * b.re + a.im * b.im) / d, im: (a.im * b.re - a.re * b.im) / d }
+}
+pub fn Cx.size(a: Cx) -> f64 { (a.re * a.re + a.im * a.im).sqrt() }
+pub fn Cx.root(a: Cx) -> Cx {
+    let m = a.size()
+    let re = most((m + a.re) / 2.0, 0.0).sqrt()
+    let im = most((m - a.re) / 2.0, 0.0).sqrt()
+    Cx { re, im: if a.im < 0.0 { -im } else { im } }
+}
+
+@derive(Copy, Eq)
+pub enum Pass { Low, High, Band }
+
+/// A Butterworth filter as a chain of sections; `hi` counts only for a band.
+priv fn butter(pass: Pass, order: u64, lo: f64, hi: f64) -> Vec<Section> {
+    let double = 2.0 * RATE
+    let warp = double * (PI * lo / RATE).tan()
+    let warp_hi = double * (PI * hi / RATE).tan()
+    let centre = (warp * warp_hi).sqrt()
+    let out: Vec<Section> = []
+    let n = order.to_f64()
+    let at = match pass { .Low => 0.0, .High => PI, .Band => 2.0 * (centre / double).atan() }
+    for k in 0..order {
+        let angle = PI * (2.0 * k.to_f64() + n + 1.0) / (2.0 * n)
+        let p = Cx { re: angle.cos(), im: angle.sin() }
+        if p.im < -0.000000001 { continue }
+        let alone = p.im < 0.000000001
+        if alone { p.im = 0.0 }
+        if pass == Pass.Band {
+            let half = Cx { re: p.re * (warp_hi - warp) / 2.0, im: p.im * (warp_hi - warp) / 2.0 }
+            let square = half.times(half)
+            let root = Cx { re: square.re - centre * centre, im: square.im }.root()
+            let one = digital(half.plus(root))
+            let two = digital(half.less(root))
+            if alone { out.push(levelled(1.0, 0.0, -1.0, -(one.re + two.re), one.times(two).re, at)) } else {
+                for z in [one, two] { out.push(levelled(1.0, 0.0, -1.0, -2.0 * z.re, z.re * z.re + z.im * z.im, at)) }
+            }
+            continue
+        }
+        let s = if pass == Pass.Low { Cx { re: p.re * warp, im: p.im * warp } } else { Cx { re: warp, im: 0.0 }.over(p) }
+        let z = digital(s)
+        let side = if pass == Pass.Low { 1.0 } else { -1.0 }
+        if alone { out.push(levelled(1.0, side, 0.0, -z.re, 0.0, at)) } else { out.push(levelled(1.0, 2.0 * side, 1.0, -2.0 * z.re, z.re * z.re + z.im * z.im, at)) }
+    }
+    out
+}
+
+priv fn digital(s: Cx) -> Cx { Cx { re: 2.0 * RATE + s.re, im: s.im }.over(Cx { re: 2.0 * RATE - s.re, im: -s.im }) }
+
+/// The section made to leave the frequency `at` (in radians) as loud as it was.
+priv fn levelled(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64, at: f64) -> Section {
+    let z = Cx { re: at.cos(), im: -at.sin() }
+    let zz = z.times(z)
+    let top = Cx { re: b0 + b1 * z.re + b2 * zz.re, im: b1 * z.im + b2 * zz.im }
+    let low = Cx { re: 1.0 + a1 * z.re + a2 * zz.re, im: a1 * z.im + a2 * zz.im }
+    let g = low.size() / top.size()
+    Section { b0: b0 * g, b1: b1 * g, b2: b2 * g, a1, a2 }
+}
+
+priv fn run_chain(chain: Vec<Section>, mut x: Vec<f64>, settled: bool) {
+    let first = if x.len() > 0 { x[0] } else { 0.0 }
+    for s in chain {
+        let z1 = 0.0
+        let z2 = 0.0
+        if settled {
+            let y = first * (s.b0 + s.b1 + s.b2) / (1.0 + s.a1 + s.a2)
+            z2 = s.b2 * first - s.a2 * y
+            z1 = s.b1 * first - s.a1 * y + z2
+            first = y
+        }
+        for i in 0..x.len() {
+            let v = x[i]
+            let y = s.b0 * v + z1
+            z1 = s.b1 * v - s.a1 * y + z2
+            z2 = s.b2 * v - s.a2 * y
+            x[i] = y
+        }
+    }
+}
+
+priv fn narrow(x: Vec<f64>) -> Vec<f32> {
+    let o = Vec.with_capacity<f32>(x.len())
+    for v in x { o.push(v.to_f32()) }
+    o
+}
+
+priv fn widen(x: Vec<f32>) -> Vec<f64> {
+    let o = Vec.with_capacity<f64>(x.len())
+    for v in x { o.push(v.to_f64()) }
+    o
+}
+
+priv fn filter_one(x: Vec<f32>, chain: Vec<Section>) -> Vec<f32> {
+    let w = widen(x)
+    run_chain(chain, mut w, false)
+    narrow(w)
+}
+
+priv fn filtered(y: Stereo, pass: Pass, order: u64, lo: f64, hi: f64) -> Stereo {
+    let c = butter(pass, order, lo, hi)
+    Stereo { l: filter_one(y.l, c), r: filter_one(y.r, c) }
+}
+
+/// Filters forwards and backwards, so nothing moves in time.
+priv fn still_one(x: Vec<f32>, chain: Vec<Section>) -> Vec<f32> {
+    let n = x.len()
+    let flat: u64 = 0
+    let flat_a: u64 = 0
+    for s in chain {
+        if s.b2 == 0.0 { flat += 1 }
+        if s.a2 == 0.0 { flat_a += 1 }
+    }
+    let pad = 3 * (2 * chain.len() + 1 - std.num.min(flat, flat_a))
+    let w = Vec.with_capacity<f64>(n + 2 * pad)
+    for i in 0..pad { w.push(2.0 * x[0].to_f64() - x[pad - i].to_f64()) }
+    for v in x { w.push(v.to_f64()) }
+    for i in 0..pad { w.push(2.0 * x[n - 1].to_f64() - x[n - 2 - i].to_f64()) }
+    for _ in 0..2u64 {
+        run_chain(chain, mut w, true)
+        w.reverse()
+    }
+    let o = Vec.with_capacity<f32>(n)
+    for i in 0..n { o.push(w[pad + i].to_f32()) }
+    o
+}
+
+priv fn still(y: Stereo, pass: Pass, order: u64, lo: f64, hi: f64) -> Stereo {
+    let c = butter(pass, order, lo, hi)
+    Stereo { l: still_one(y.l, c), r: still_one(y.r, c) }
+}
+
+// Moving windows. Past its ends the sound is mirrored.
+
+/// What is left of `i` after whole steps of `n`, never below 0.
+priv fn wrapped(i: i64, n: i64) -> i64 { ((i % n) + n) % n }
+
+priv fn mirrored(i: i64, n: i64) -> u64 {
+    let k = wrapped(i, 2 * n)
+    if k < n { k.to_u64() } else { (2 * n - 1 - k).to_u64() }
+}
+
+priv fn averaged(x: Vec<f32>, size: u64) -> Vec<f32> {
+    let n = x.len().to_i64()
+    let left = (size / 2).to_i64()
+    let right = size.to_i64() - left - 1
+    let sum = 0.0
+    for i in -left..right + 1 { sum += x[mirrored(i, n)].to_f64() }
+    let o = Vec.with_capacity<f32>(x.len())
+    let share = 1.0 / size.to_f64()
+    for i in 0..n {
+        o.push((sum * share).to_f32())
+        let a = i - left
+        let b = i + right + 1
+        sum += (if b < n { x[b.to_u64()] } else { x[mirrored(b, n)] }).to_f64() - (if a >= 0 { x[a.to_u64()] } else { x[mirrored(a, n)] }).to_f64()
+    }
+    o
+}
+
+priv fn highest(x: Vec<f32>, size: u64) -> Vec<f32> {
+    let n = x.len()
+    let left = size / 2
+    let right = size - left - 1
+    // Places still in the running, from the highest value down.
+    let line: Vec<u64> = Vec.with_capacity(n)
+    let head: u64 = 0
+    let o = Vec.with_capacity<f32>(n)
+    for i in 0..n + right {
+        if i < n {
+            while line.len() > head && x[line[line.len() - 1]] <= x[i] { line.truncate(line.len() - 1) }
+            line.push(i)
+        }
+        if i < right { continue }
+        let at = i - right
+        while line[head] + left < at { head += 1 }
+        o.push(x[line[head]])
+    }
+    o
+}
+
+/// The value that `part` percent of them lie under.
+priv fn percentile(x: Vec<f32>, part: f64) -> f64 {
+    let v = x.clone()
+    let at = part / 100.0 * (v.len() - 1).to_f64()
+    let k = at.to_u64()
+    select(mut v, k)
+    let a = v[k].to_f64()
+    if k + 1 >= v.len() { return a }
+    let b = v[k + 1]
+    for i in k + 1..v.len() { if v[i] < b { b = v[i] } }
+    a + (b.to_f64() - a) * (at - k.to_f64())
+}
+
+/// Puts the `k`th smallest in its place, with nothing larger before it.
+priv fn select(mut v: Vec<f32>, k: u64) {
+    let lo: i64 = 0
+    let hi = v.len().to_i64() - 1
+    let want = k.to_i64()
+    while lo < hi {
+        let pivot = v[((lo + hi) / 2).to_u64()]
+        let i = lo
+        let j = hi
+        while i <= j {
+            while v[i.to_u64()] < pivot { i += 1 }
+            while v[j.to_u64()] > pivot { j -= 1 }
+            if i <= j {
+                let t = v[i.to_u64()]
+                v[i.to_u64()] = v[j.to_u64()]
+                v[j.to_u64()] = t
+                i += 1
+                j -= 1
+            }
+        }
+        if want <= j { hi = j } else if want >= i { lo = i } else { return }
+    }
+}
+
+// Fourier transforms
+
+pub struct Fft { n: u64, cos: Vec<f64>, sin: Vec<f64>, swap: Vec<u32> }
+
+/// `n` must be a power of two.
+pub fn Fft.new(n: u64) -> Fft {
+    let f = Fft { n, cos: Vec.with_capacity(n / 2), sin: Vec.with_capacity(n / 2), swap: Vec.with_capacity(n) }
+    for i in 0..n / 2 {
+        let a = -2.0 * PI * i.to_f64() / n.to_f64()
+        f.cos.push(a.cos())
+        f.sin.push(a.sin())
+    }
+    f.swap.push(0)
+    for i in 1..n { f.swap.push((f.swap[i / 2] >> 1) | (if i % 2 == 1 { (n / 2).to_u32() } else { 0u32 })) }
+    f
+}
+
+pub fn Fft.run(f: Fft, mut re: Vec<f64>, mut im: Vec<f64>) {
+    for i in 0..f.n {
+        let j = f.swap[i].to_u64()
+        if j > i {
+            let a = re[i]
+            re[i] = re[j]
+            re[j] = a
+            let b = im[i]
+            im[i] = im[j]
+            im[j] = b
+        }
+    }
+    let half: u64 = 1
+    while half < f.n {
+        let step = f.n / (2 * half)
+        let from: u64 = 0
+        while from < f.n {
+            for k in 0..half {
+                let c = f.cos[k * step]
+                let s = f.sin[k * step]
+                let a = from + k
+                let b = a + half
+                let x = re[b] * c - im[b] * s
+                let y = re[b] * s + im[b] * c
+                re[b] = re[a] - x
+                im[b] = im[a] - y
+                re[a] = re[a] + x
+                im[a] = im[a] + y
+            }
+            from += 2 * half
+        }
+        half *= 2
+    }
+}
+
+/// The way back: swapping the two parts turns the forward transform around.
+pub fn Fft.back(f: Fft, mut re: Vec<f64>, mut im: Vec<f64>) {
+    f.run(mut im, mut re)
+    let g = 1.0 / f.n.to_f64()
+    for i in 0..f.n {
+        re[i] = re[i] * g
+        im[i] = im[i] * g
+    }
+}
+
+/// `x` through the kernel `k`, starting `skip` samples in and as long as `x`.
+priv fn convolved(x: Vec<f32>, k: Vec<f64>, skip: u64) -> Vec<f32> {
+    let size: u64 = 8192
+    while size < 4 * k.len() { size *= 2 }
+    let f = Fft.new(size)
+    let kr = k.clone()
+    let ki: Vec<f64> = Vec.filled(size, 0.0)
+    while kr.len() < size { kr.push(0.0) }
+    f.run(mut kr, mut ki)
+    let block = size - k.len() + 1
+    let n = x.len()
+    let sum: Vec<f64> = Vec.filled(n + k.len() + 2 * size, 0.0)
+    let at: u64 = 0
+    // Two pieces go through at once: one as the real part, the next as the imaginary.
+    while at < n {
+        let re: Vec<f64> = Vec.filled(size, 0.0)
+        let im: Vec<f64> = Vec.filled(size, 0.0)
+        for i in 0..block {
+            if at + i < n { re[i] = x[at + i].to_f64() }
+            if at + block + i < n { im[i] = x[at + block + i].to_f64() }
+        }
+        f.run(mut re, mut im)
+        for i in 0..size {
+            let a = re[i] * kr[i] - im[i] * ki[i]
+            im[i] = re[i] * ki[i] + im[i] * kr[i]
+            re[i] = a
+        }
+        f.back(mut re, mut im)
+        for i in 0..size {
+            sum[at + i] += re[i]
+            sum[at + block + i] += im[i]
+        }
+        at += 2 * block
+    }
+    let o = Vec.with_capacity<f32>(n)
+    for i in 0..n { o.push(sum[skip + i].to_f32()) }
+    o
+}
+
+// Four times the rate and back
+
+priv fn bessel(x: f64) -> f64 {
+    let sum = 1.0
+    let t = 1.0
+    for k in 1..40u64 {
+        t *= x / (2.0 * k.to_f64()) * (x / (2.0 * k.to_f64()))
+        sum += t
+    }
+    sum
+}
+
+/// 81 taps of a low-pass at a quarter of the high rate, adding up to `gain`.
+priv fn quarter(gain: f64) -> Vec<f64> {
+    let h: Vec<f64> = []
+    let sum = 0.0
+    for i in 0..81u64 {
+        let k = i.to_f64() - 40.0
+        let s = if k == 0.0 { 1.0 } else { (PI * k / 4.0).sin() / (PI * k / 4.0) }
+        let w = bessel(5.0 * most(1.0 - (k / 40.0) * (k / 40.0), 0.0).sqrt()) / bessel(5.0)
+        h.push(s * w)
+        sum += s * w
+    }
+    for i in 0..81u64 { h[i] = h[i] * gain / sum }
+    h
+}
+
+/// The sound between the samples: value `m` of `x` at four times the rate.
+priv fn finer(x: Vec<f32>, h: Vec<f64>, m: i64) -> f64 {
+    // Tap k meets sample (m + 40 - k) / 4.
+    let k = wrapped(m + 40, 4)
+    let at = (m + 40 - k) / 4
+    let sum = 0.0
+    while k < 81 {
+        if at >= 0 && at < x.len().to_i64() { sum += h[k.to_u64()] * x[at.to_u64()].to_f64() }
+        k += 4
+        at -= 1
+    }
+    sum
+}

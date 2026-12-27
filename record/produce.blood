@@ -1,0 +1,288 @@
+namespace vavrik
+
+// Mixes a song like a record, from his separate takes.
+
+/// One measured syllable of the original singer. Verses count from 1.
+@derive(Copy)
+pub struct Syllable { a: f64, b: f64, verse: u64, loud: f64 }
+
+/// What was measured from the original singer.
+pub struct Guide { start: f64, tone: Vec<f64>, all: Vec<Syllable> }
+
+/// The mixing wishes: for the whole song, for each verse, and for single verses.
+pub struct Wishes { bpm: f64, all: Map<str, f64>, each: Map<str, f64>, verses: Map<u64, Map<str, f64>> }
+
+@derive(Copy)
+pub struct Verse { n: u64, a: f64, z: f64 }
+
+/// What he sang for the record. Only the lead is a must.
+pub struct Stems { lead: Vec<Pair>, left: Vec<Pair>, right: Vec<Pair>, third: Vec<Pair>, low: Vec<Pair>, extra: Vec<Pair> }
+
+pub struct Record { voice: Stereo, music: Stereo, mix: Stereo, notes: str }
+
+priv const WISHES: str = "|match|warm|hp|air|gain|high|duck|trim|echo_beats|over|body|wide|third|low|plate|hall|echo|"
+
+priv fn parse_guide(text: str) -> Guide fails { Unreadable } {
+    let g = Guide { start: 0.0, tone: [], all: [] }
+    for l in text.lines() {
+        let w = words_of(l)
+        if w.is_empty() { continue }
+        if w[0] == "start" && w.len() == 2 { g.start = decimal(w[1])? } else if w[0] == "tone" && w.len() == 14 { for k in 1..14u64 { g.tone.push(decimal(w[k])?) } } else if w.len() == 4 {
+            g.all.push(Syllable { a: decimal(w[0])?, b: decimal(w[1])?, verse: decimal(w[2])?.to_u64(), loud: decimal(w[3])? })
+        } else { fail Unreadable { why: "guide.txt: cannot read `$l`" } }
+    }
+    if g.tone.is_empty() || g.all.is_empty() { fail Unreadable { why: "guide.txt needs a `tone` line and at least one syllable" } }
+    g
+}
+
+priv fn parse_wishes(text: str) -> Wishes fails { Unreadable } {
+    let o = Wishes { bpm: 120.0, all: Map.new(), each: Map.new(), verses: Map.new() }
+    for l in text.lines() {
+        let w = words_of(l)
+        if w.is_empty() { continue }
+        if w[0] == "bpm" && w.len() == 2 {
+            o.bpm = decimal(w[1])?
+            continue
+        }
+        let from: u64 = if w[0] == "verse" { 2 } else { 1 }
+        if !among("|all|each|verse|", w[0]) || w.len() < from || (w.len() - from) % 2 != 0 { fail Unreadable { why: "record.txt: cannot read `$l`" } }
+        let m: Map<str, f64> = Map.new()
+        for k in 0..(w.len() - from) / 2 {
+            if !among(WISHES, w[from + 2 * k]) { fail Unreadable { why: "record.txt: there is no `${w[from + 2 * k]}`" } }
+            m.insert(w[from + 2 * k].clone(), decimal(w[from + 2 * k + 1])?)
+        }
+        if w[0] == "all" { o.all = m } else if w[0] == "each" { o.each = m } else { o.verses.insert(decimal(w[1])?.to_u64(), m) }
+    }
+    o
+}
+
+pub fn Wishes.song(w: Wishes, name: str, plain: f64) -> f64 { w.all.get_cloned(name) ?? plain }
+pub fn Wishes.verse(w: Wishes, n: u64, name: str, plain: f64) -> f64 {
+    if w.verses.get_cloned(n) is .Some(m) { if m.get_cloned(name) is .Some(v) { return v } }
+    w.each.get_cloned(name) ?? plain
+}
+
+priv fn verses_of(g: Guide) -> Vec<Verse> {
+    let o: Vec<Verse> = []
+    for s in g.all {
+        let k = o.find_index { (v: Verse) -> bool => v.n == s.verse } ?? o.len()
+        if k == o.len() { o.push(Verse { n: s.verse, a: s.a, z: s.b }) }
+        o[k].a = least(o[k].a, s.a)
+        o[k].z = most(o[k].z, s.b)
+    }
+    o.sort_by { (a, b) -> Ordering => a.n.cmp(b.n) }
+    o
+}
+
+priv fn split_pairs(x: Vec<Pair>, n: u64) -> Stereo {
+    let o = Stereo { l: Vec.with_capacity(n), r: Vec.with_capacity(n) }
+    for i in 0..n {
+        let p = if i < x.len() { x[i] } else { Pair {} }
+        o.l.push(p.l.to_f32())
+        o.r.push(p.r.to_f32())
+    }
+    o
+}
+
+/// The line through (time, value) points for every sample, flat beyond its ends.
+priv fn drawn(points: Vec<Point>, n: u64, start: f64) -> Vec<f32> {
+    let o = Vec.with_capacity<f32>(n)
+    let k: u64 = 0
+    for i in 0..n {
+        let t = i.to_f64() / RATE - start
+        while k + 1 < points.len() && points[k + 1].t <= t { k += 1 }
+        let v = if t <= points[0].t { points[0].v } else if k + 1 == points.len() { points[k].v } else { lerp(points[k].v, points[k + 1].v, (t - points[k].t) / (points[k + 1].t - points[k].t)) }
+        o.push(v.to_f32())
+    }
+    o
+}
+
+priv fn median(v: Vec<f64>) -> f64 {
+    let s = v.clone()
+    s.sort_by { (a, b) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let h = s.len() / 2
+    if s.len() % 2 == 1 { s[h] } else { (s[h - 1] + s[h]) / 2.0 }
+}
+
+/// Leans on the words the singer leans on, and throws away the ones thrown away.
+priv fn leaning(x: Stereo, g: Guide) -> Stereo {
+    let m = changed(averaged(changed(middle(x)) { v => v * v }, 480)) { v => most(v, 0.0) }
+    let mine: Vec<f64> = []
+    for s in g.all {
+        let a = (s.a * RATE).to_u64()
+        let b = std.num.min(std.num.max((s.b * RATE).to_u64(), a + 1500), m.len())
+        let sum = 0.0
+        for i in a..b { sum += m[i].to_f64() }
+        mine.push(20.0 * ((sum / std.num.max(b - std.num.min(a, b), 1).to_f64()).sqrt() + 0.000001).log10())
+    }
+    let line: Vec<Point> = []
+    for v in verses_of(g) {
+        let own: Vec<f64> = []
+        let hers: Vec<f64> = []
+        for i in 0..mine.len() {
+            if g.all[i].verse != v.n { continue }
+            own.push(mine[i])
+            hers.push(g.all[i].loud)
+        }
+        let own_mid = median(own)
+        let her_mid = median(hers)
+        for i in 0..mine.len() { if g.all[i].verse == v.n { line.push(Point { t: g.all[i].a + 0.03, v: clamp(0.55 * clamp(g.all[i].loud - her_mid, -9.0, 6.0) - 0.75 * (mine[i] - own_mid), -9.0, 9.0) }) } }
+    }
+    times_line(x, changed(drawn(line, x.len(), 0.0)) { v => from_db(v) })
+}
+
+/// Makes his highest notes softer and rounder.
+priv fn eased(x: Stereo, pitch: Vec<f32>, by: f64) -> Stereo {
+    let k = averaged(changed(pitch) { h => clamp((h - 60.5) / 5.0, 0.0, 1.0) }, 2400)
+    let s = averaged(changed(pitch) { h => clamp((h - 54.0) / 6.0, 0.0, 1.0) }, 2400)
+    let top = still(x, .High, 1, 4800.0, 0.0)
+    both_ways(x, top) { i, a, b => (a - b * (1.0 - from_db(-7.0 * s[i].to_f64()))) * from_db(-by * k[i].to_f64()) }
+}
+
+@derive(Copy, Eq)
+pub enum Part { Lead, Left, Right, Third, Low, Extra }
+
+/// One take, made ready for the mix. A take he did not sing stays silent.
+priv fn ready(part: Part, stems: Stems, n: u64, g: Guide, w: Wishes, pitch: Vec<f32>) -> Stereo {
+    let raw: Vec<Pair> = match part { .Lead => stems.lead.clone(), .Left => stems.left.clone(), .Right => stems.right.clone(), .Third => stems.third.clone(), .Low => stems.low.clone(), .Extra => stems.extra.clone() }
+    if raw.is_empty() { return split_pairs(raw, n) }
+    let x = split_pairs(raw, n)
+    let level = 0.1 / sung_level(x)
+    x = each_way(x) { _i, v => v * level }
+    x = filtered(x, .High, 2, w.song("hp", 70.0), 0.0)
+    let want: Vec<f64> = []
+    for k in 0..13u64 {
+        want.push(g.tone[k] + w.song("air", 0.0) * clamp((k.to_f64() - 8.0) / 2.0, 0.0, 1.0)
+            + w.song("warm", 0.0) * along([0.0, 3.0, 6.0, 12.0], [1.0, 0.5, 0.0, -1.0], k.to_f64()))
+    }
+    let main = part == Part.Lead || part == Part.Extra
+    x = toned(x, want, (if main { 0.75 } else { 0.6 }) * w.song("match", 0.35))
+    x = squeezed(x, 3.0, -1.0, 0.008, 0.09)
+    x = if part == Part.Lead { leaning(x, g) } else { lifted(x, 0.4) }
+    x = warmed(x)
+    x = calmed(x, 2300.0, 5200.0, 76.0, 1.0)
+    x = calmed(x, 5800.0, 10500.0, 86.0, 0.85)
+    x = eased(smooth_rings(x), pitch, w.song("high", 2.0))
+    match part {
+        .Left => calmed(filtered(x, .High, 2, 180.0, 0.0), 4500.0, 12000.0, 55.0, 1.0)
+        .Right => calmed(filtered(x, .High, 2, 180.0, 0.0), 4500.0, 12000.0, 55.0, 1.0)
+        .Third => filtered(x, .High, 2, 220.0, 0.0)
+        .Low => filtered(x, .Low, 2, 5000.0, 0.0)
+        _ => x
+    }
+}
+
+priv fn add_scaled(mut y: Stereo, x: Stereo, left: f64, right: f64, g: |u64| -> f64) {
+    for i in 0..y.len() {
+        let k = g(i)
+        if k == 0.0 { continue }
+        y.l[i] = (y.l[i].to_f64() + k * left * x.l[i].to_f64()).to_f32()
+        y.r[i] = (y.r[i].to_f64() + k * right * x.r[i].to_f64()).to_f32()
+    }
+}
+
+/// Adds a take as one voice standing at `pan`.
+priv fn add_at(mut y: Stereo, x: Stereo, pan: f64, g: |u64| -> f64) {
+    let m = middle(x)
+    let from = Stereo { l: m.clone(), r: m }
+    let a = (pan + 1.0) * PI / 4.0
+    add_scaled(mut y, from, a.cos() * 1.414, a.sin() * 1.414, g)
+}
+
+/// How much of a wish holds at each moment: it fades in before its verse and out after.
+priv fn riding(v: Vec<Verse>, w: Wishes, name: str, n: u64) -> Vec<f32> {
+    let o: Vec<f32> = Vec.filled(n, 0.0f32)
+    for s in v {
+        let k = w.verse(s.n, name, 0.0)
+        if k == 0.0 { continue }
+        for i in (most(s.a - 0.3, 0.0) * RATE).to_u64()..std.num.min(((s.z + 0.5) * RATE).to_u64(), n) {
+            let t = i.to_f64() / RATE
+            o[i] = most(o[i].to_f64(), k * clamp(least((t - s.a + 0.15) / 0.12, (s.z + 0.25 - t) / 0.12) + 0.5, 0.0, 1.0)).to_f32()
+        }
+    }
+    o
+}
+
+priv fn heard_in(y: Stereo, lo: f64, hi: f64) -> Vec<f32> { filter_one(middle(y), butter(.Band, 3, lo, hi)) }
+
+/// Loudness between two moments, in dB.
+priv fn level_of(x: Vec<f32>, a: f64, z: f64) -> f64 {
+    let from = std.num.min((most(a, 0.0) * RATE).to_u64(), x.len())
+    let to = std.num.clamp((z * RATE).to_u64(), from, x.len())
+    let sum = 0.0
+    let square = 0.0
+    for i in from..to {
+        sum += x[i].to_f64()
+        square += x[i].to_f64() * x[i].to_f64()
+    }
+    let n = std.num.max(to - from, 1).to_f64()
+    10.0 * most(square / n - (sum / n) * (sum / n), 0.00000000000000000001).log10()
+}
+
+priv fn shifted(y: Stereo, line: Vec<Point>) -> Stereo { times_line(y, changed(drawn(line, y.len(), 0.0)) { v => from_db(v) }) }
+
+priv fn produce(stems: Stems, back: Vec<Pair>, curve: Vec<Point>, g: Guide, w: Wishes) -> Record needs { std.tasks.Tasks } {
+    let n = back.len()
+    let b = split_pairs(back, n)
+    let pitch = drawn(curve, n, g.start)
+    let v = verses_of(g)
+    let parts: [Part; 6] = [.Lead, .Left, .Right, .Third, .Low, .Extra]
+    let done = std.tasks.par_map(parts) { p => ready(p, stems, n, g, w, pitch) }
+    let lead = done[0].clone()
+    let y = lead.clone()
+    let wide = riding(v, w, "wide", n)
+    let third = riding(v, w, "third", n)
+    let low = riding(v, w, "low", n)
+    add_at(mut y, done[1], -0.85) { i => wide[i].to_f64() }
+    add_at(mut y, done[2], 0.85) { i => wide[i].to_f64() }
+    add_at(mut y, done[3], -0.45) { i => third[i].to_f64() }
+    add_scaled(mut y, done[4], 1.0, 1.0) { i => low[i].to_f64() * clamp((pitch[i].to_f64() - 55.0) / 4.0, 0.0, 1.0) }
+    if stems.extra.len() > 0 { add_scaled(mut y, done[5], 0.9, 0.9) { _i => 1.0 } }
+    // The echo answers only in the gaps.
+    let busy = averaged(highest(envelope(lead, 0.12), samples_in(0.15)), samples_in(0.12))
+    let plate = riding(v, w, "plate", n)
+    let hall = riding(v, w, "hall", n)
+    let echo = riding(v, w, "echo", n)
+    let dry = y.clone()
+    add_scaled(mut y, plated(dry, 0.9, 0.022, 1), 1.0, 1.0) { i => plate[i].to_f64() }
+    add_scaled(mut y, plated(lead, 2.3, 0.035, 2), 1.0, 1.0) { i => hall[i].to_f64() }
+    add_scaled(mut y, echoed(lead, 60.0 / w.bpm * w.song("echo_beats", 1.5)), 1.0, 1.0) { i => echo[i].to_f64() * (1.0 - 0.8 * clamp(busy[i].to_f64() / 0.05, 0.0, 1.0)) }
+    // The music makes room for his words while he sings.
+    let on = averaged(highest(changed(envelope(y, 0.12)) { e => clamp(e / 0.06, 0.0, 1.0) }, samples_in(0.12)), samples_in(0.35))
+    let duck = w.song("duck", 0.22)
+    let music = both_ways(b, still(b, .Band, 1, 700.0, 5000.0)) { i, a, m => a - m * on[i].to_f64() * duck }
+    // His level over the music, verse by verse, and no more body than asked.
+    let words = heard_in(y, 700.0, 5000.0)
+    let body = heard_in(y, 150.0, 700.0)
+    let music_words = heard_in(music, 700.0, 5000.0)
+    let music_body = heard_in(music, 150.0, 700.0)
+    let up: Vec<Point> = []
+    let down: Vec<Point> = []
+    for s in v {
+        let gain = level_of(music_words, s.a, s.z) - level_of(words, s.a, s.z) + w.verse(s.n, "over", 7.0)
+        let less = least(0.0, w.verse(s.n, "body", 4.0) - (level_of(body, s.a, s.z) - level_of(music_body, s.a, s.z)) - gain)
+        for t in [s.a - 0.1, s.z + 0.1] {
+            up.push(Point { t, v: gain })
+            down.push(Point { t, v: most(less * w.song("trim", 1.35), -12.0) })
+        }
+    }
+    let line = drawn(down, n, 0.0)
+    y = both_ways(y, still(y, .Band, 1, 130.0, 750.0)) { i, a, m => a - m * (1.0 - from_db(line[i].to_f64())) }
+    y = shifted(y, up)
+    // The body cut takes some of the words with it: give half of that back.
+    let left = heard_in(y, 700.0, 5000.0)
+    let again: Vec<Point> = []
+    for s in v {
+        let more = 0.5 * clamp(w.verse(s.n, "over", 7.0) - (level_of(left, s.a, s.z) - level_of(music_words, s.a, s.z)), -3.0, 4.0)
+        for t in [s.a - 0.1, s.z + 0.1] { again.push(Point { t, v: more }) }
+    }
+    y = shifted(y, again)
+    let gain = w.song("gain", 0.8)
+    let sum = squeezed(both_ways(music, y) { _i, a, c => gain * (a + c) }, 1.6, 2.0, 0.03, 0.2)
+    let (mix, held) = under_ceiling(filtered(sum, .Low, 4, 19000.0, 0.0))
+    let notes = "peaks held ${fixed(-held, 1)} dB\n"
+    let a = heard_in(y, 700.0, 5000.0)
+    let c = heard_in(y, 150.0, 700.0)
+    for s in v { notes.push("verse ${s.n}, ${fixed(s.a, 0)} to ${fixed(s.z, 0)} s: words ${fixed(level_of(a, s.a, s.z) - level_of(music_words, s.a, s.z), 1)} dB over the music, body ${fixed(level_of(c, s.a, s.z) - level_of(music_body, s.a, s.z), 1)}\n") }
+    Record { voice: y, music, mix, notes }
+}
