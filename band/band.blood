@@ -1,0 +1,155 @@
+namespace vavrik
+
+// Plays the chart and mixes the band around the place his voice will take.
+
+/// How loud each instrument is when `loud` is 0, and what lies too low to be any use.
+priv fn fitted(name: str) -> (f64, f64) {
+    match name {
+        "kick" => (-3.5, 30.0)
+        "snare" => (0.0, 120.0)
+        "clap" => (1.5, 350.0)
+        "rim" => (-8.0, 300.0)
+        "hat" => (-9.5, 3000.0)
+        "open" => (-11.5, 3000.0)
+        "shaker" => (-12.5, 3000.0)
+        "tom" => (-7.0, 60.0)
+        "crash" => (-6.0, 2000.0)
+        "rise" => (-5.0, 200.0)
+        "boom" => (-7.0, 28.0)
+        "bass" => (-6.5, 32.0)
+        "stab" => (-9.5, 120.0)
+        "keys" => (-18.5, 170.0)
+        "string" => (-7.0, 150.0)
+        "pad" => (-9.5, 160.0)
+        "choir" => (-9.0, 180.0)
+        "lead" => (-9.0, 250.0)
+        _ => (-12.0, 300.0)
+    }
+}
+
+/// One instrument alone, at its level, before the shared room.
+priv fn line_played(c: Chart, line: Line, n: u64) -> Stereo {
+    let y = Stereo { l: Vec.filled(n, 0.0f32), r: Vec.filled(n, 0.0f32) }
+    let last = -1.0
+    let lean = 0.0
+    for h in line.hits {
+        // Nobody plays like a clock. Kick and bass stay together, the rest drift by a few thousandths.
+        let r = Rng.new(h.seed + 9)
+        if h.at != last { lean = 0.0035 * r.next() }
+        last = h.at
+        let late = if among("|kick|bass|rise|", line.name) { 0.0 } else { lean }
+        let loud = h.loud * (1.0 + (if among("|hat|shaker|string|drop|", line.name) { 0.22 } else { 0.08 }) * r.next())
+        let x = played(line.name, h, line.desk.bright)
+        let from = ((h.at + late) * RATE).round().to_i64()
+        for i in 0..x.l.len() {
+            let at = from + i.to_i64()
+            if at < 0 || at >= n.to_i64() { continue }
+            y.l[at.to_u64()] = (y.l[at.to_u64()].to_f64() + loud * x.l[i].to_f64()).to_f32()
+            y.r[at.to_u64()] = (y.r[at.to_u64()].to_f64() + loud * x.r[i].to_f64()).to_f32()
+        }
+    }
+    let (level, floor) = fitted(line.name)
+    let g = from_db(level + line.desk.loud)
+    let left = g * clamp(1.0 - line.desk.side, 0.0, 1.0)
+    let right = g * clamp(1.0 + line.desk.side, 0.0, 1.0)
+    let z = filtered(y, .High, 2, floor, 0.0)
+    for i in 0..n {
+        z.l[i] = (z.l[i].to_f64() * left).to_f32()
+        z.r[i] = (z.r[i].to_f64() * right).to_f32()
+    }
+    ridden(line, z)
+}
+
+/// `ride` changes the level for whole bars; it moves over a twentieth of a second.
+priv fn ridden(line: Line, y: Stereo) -> Stereo {
+    if line.ride.is_empty() { return y.clone() }
+    let g: Vec<f32> = Vec.filled(y.len(), 1.0f32)
+    for k in 0..line.ride.len() / 2 {
+        let a = most(line.ride[2 * k].t * RATE, 0.0).to_u64()
+        let b = std.num.min(most(line.ride[2 * k + 1].t * RATE, 0.0).to_u64(), y.len())
+        for i in a..b { g[i] = from_db(line.ride[2 * k].v).to_f32() }
+    }
+    times_line(y, averaged(g, samples_in(0.05)))
+}
+
+/// What the kick leaves for the others: they duck when it strikes and swell back before the next.
+priv fn pumping(c: Chart, n: u64) -> Vec<f32> {
+    let g: Vec<f32> = Vec.filled(n, 0.0f32)
+    for line in c.lines {
+        if line.name != "kick" { continue }
+        for h in line.hits {
+            let from = most(h.at * RATE, 0.0).to_u64()
+            for i in 0..samples_in(0.36) {
+                if from + i >= n { break }
+                let t = i.to_f64() / RATE
+                let v = smooth(t / 0.004) * (1.0 - smooth((t - 0.03) / 0.3)) * least(1.0, h.loud * 1.25)
+                if v > g[from + i].to_f64() { g[from + i] = v.to_f32() }
+            }
+        }
+    }
+    g
+}
+
+/// The band's music as long as asked, with a report for the agent.
+priv fn play_band(c: Chart, seconds: f64) -> (Stereo, str) needs { std.tasks.Tasks } {
+    let n = samples_in(seconds)
+    let pump = pumping(c, n)
+    let all = std.tasks.par_map(c.lines) { line => line_played(c, line, n) }
+    let dry = silent(seconds)
+    let wet = silent(seconds)
+    let far = silent(seconds)
+    let notes = ""
+    for k in 0..c.lines.len() {
+        let line = c.lines[k]
+        let d = line.desk
+        if line.hits.is_empty() { continue }
+        add_scaled(mut dry, all[k], 1.0, 1.0) { i => 1.0 - d.pump * pump[i].to_f64() }
+        if d.room > 0.0 { add_scaled(mut wet, all[k], d.room, d.room) { i => 1.0 - d.pump * pump[i].to_f64() } }
+        if d.echo > 0.0 { add_scaled(mut far, all[k], d.echo, d.echo) { i => 1.0 - d.pump * pump[i].to_f64() } }
+        let from = line.hits[0].at
+        let to = 0.0
+        for h in line.hits {
+            from = least(from, h.at)
+            to = most(to, h.at + h.long)
+        }
+        let whole = level_of(middle(all[k]), from, to)
+        notes.push("${line.name}: ${line.hits.len()} notes, ${fixed(from, 1)} to ${fixed(to, 1)} s, ${fixed(whole, 1)} dB\n")
+    }
+    let y = dry.clone()
+    add_scaled(mut y, plated(wet, 1.3, 0.012, 5), 1.0, 1.0) { _i => 1.0 }
+    add_scaled(mut y, echoed(far, 45.0 / c.bpm), 1.0, 1.0) { _i => 1.0 }
+    (glued(y), notes)
+}
+
+/// Brings the band to the level of other music, rounds its peaks and keeps it under the ceiling.
+priv fn glued(y: Stereo) -> Stereo {
+    let heard = kept_where(envelope(y, 0.4), singing(y))
+    let level = if heard.is_empty() { 1.0 } else { percentile(heard, 70.0) }
+    let g = 0.25 / most(level, 0.00001)
+    let e = envelope(y, 0.02)
+    let held = averaged(changed(e) { v => std.f64.pow(most(1.0, v * g / 0.25), -0.3) }, samples_in(0.03))
+    let round = each_way(times_line(y, held)) { _i, v =>
+        let x = v * g
+        // Straight until 0.5, then bending.
+        if x > 0.5 { 0.5 + 0.45 * ((x - 0.5) / 0.45).tanh() } else if x < -0.5 { -0.5 - 0.45 * ((-x - 0.5) / 0.45).tanh() } else { x }
+    }
+    let (done, _) = under_ceiling(round)
+    done
+}
+
+/// Plays SONG/band.txt into SONG/band.wav and, if wished, each instrument alone into SONG/band.
+priv fn band_song(dir: str, apart: bool) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Unreadable, std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists("$dir/band.txt")? { fail typo("$dir has no band.txt yet. `vavrik guide band` explains it") }
+    let c = parse_chart(std.sys.Fs.read_text("$dir/band.txt")?)?
+    let end = 0.0
+    for line in c.lines { for h in line.hits { end = most(end, h.at + h.long) } }
+    if end == 0.0 { fail typo("band.txt plays no notes") }
+    let (y, notes) = play_band(c, end + 3.0)
+    std.sys.Fs.write("$dir/band.wav", wav_bytes(joined(y)))?
+    if apart {
+        std.sys.Fs.make_dir_all("$dir/band")?
+        let n = samples_in(end + 3.0)
+        for line in c.lines { std.sys.Fs.write("$dir/band/${line.name}.wav", wav_loose(line_played(c, line, n)))? }
+    }
+    notes
+}

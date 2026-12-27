@@ -1,0 +1,273 @@
+namespace vavrik
+
+// Reads band.txt: chords, patterns and settings for his instruments.
+
+pub struct Harmony { root: u64, bass: u64, steps: Vec<u64> }
+
+/// Settings of one instrument, or of `all`.
+pub struct Knobs { loud: f64 = 0.0, side: f64 = 0.0, room: f64 = 0.0, echo: f64 = 0.0, bright: f64 = 0.5, pump: f64 = 0.0, base: f64 = 0.0, short: f64 = 0.0 }
+
+/// Everything one instrument has to play.
+pub struct Line { name: str, hits: Vec<Hit>, desk: Knobs, ride: Vec<Point> }
+
+pub struct Chart { bpm: f64, start: f64, bars: Map<u64, Vec<Harmony>>, lines: Vec<Line>, rests: Vec<(str, u64)> }
+
+priv const BAND_WORDS: str = "|loud|side|room|echo|bright|pump|base|short|"
+
+priv fn step_of(c: Chart) -> f64 { 15.0 / c.bpm }
+priv fn bar_at(c: Chart, bar: f64) -> f64 { c.start + (bar - 1.0) * 16.0 * step_of(c) }
+
+/// Splits `Bbm7` into its root, 0 for C, and the rest.
+priv fn root_of(s: str) -> (u64, str) fails { Unreadable } {
+    let names = "C D EF G A B"
+    if s.is_empty() || s[0..1] == " " { fail typo("a chord is empty") }
+    let k = names.find(s[0..1]) ?? 99
+    if k == 99 { fail typo("`$s` does not start with a note, C to B") }
+    if s.len() > 1 && s[1..2] == "#" { return ((k + 1) % 12, s[2..s.len()].clone()) }
+    if s.len() > 1 && s[1..2] == "b" { return ((k + 11) % 12, s[2..s.len()].clone()) }
+    (k, s[1..s.len()].clone())
+}
+
+priv fn chord_of(s: str) -> Harmony fails { Unreadable } {
+    let two = std.text.split(s, "/")
+    let (root, kind) = root_of(two[0])?
+    let steps: Vec<u64> = match kind {
+        "" => [0, 4, 7]
+        "m" => [0, 3, 7]
+        "7" => [0, 4, 7, 10]
+        "m7" => [0, 3, 7, 10]
+        "M7" => [0, 4, 7, 11]
+        "6" => [0, 4, 7, 9]
+        "m6" => [0, 3, 7, 9]
+        "sus4" => [0, 5, 7]
+        "sus2" => [0, 2, 7]
+        "add9" => [0, 4, 7, 14]
+        "m9" => [0, 3, 7, 10, 14]
+        "M9" => [0, 4, 7, 11, 14]
+        "9" => [0, 4, 7, 10, 14]
+        "dim" => [0, 3, 6]
+        "m7b5" => [0, 3, 6, 10]
+        _ => fail typo("band.txt: there is no chord `$s`; the kinds are (none) m 7 m7 M7 6 m6 9 m9 M9 add9 sus2 sus4 dim m7b5")
+    }
+    let (bass, more) = if two.len() == 2 { root_of(two[1])? } else { (root, "") }
+    if two.len() > 2 || more.len() > 0 { fail typo("band.txt: cannot read the chord `$s`") }
+    Harmony { root, bass, steps }
+}
+
+/// `3-22` or `7`.
+priv fn bars_of(s: str) -> (u64, u64) fails { Unreadable } {
+    let w = std.text.split(s, "-")
+    let a = decimal(w[0])?
+    let b = if w.len() == 2 { decimal(w[1])? } else { a }
+    if w.len() > 2 || a < 1.0 || b < a || b > 2000.0 || a.floor() != a || b.floor() != b { fail typo("band.txt: `$s` is not a bar or a stretch of bars such as 3-22") }
+    (a.to_u64(), b.to_u64())
+}
+
+/// The lowest key at or over `base` that has this name.
+priv fn at_or_over(name: u64, base: u64) -> u64 { base + (name + 120 - base % 12) % 12 }
+
+/// Where each instrument sits unless `base` moves it.
+priv fn home_of(name: str) -> f64 {
+    match name {
+        "bass" => 33.0
+        "tom" => 45.0
+        "pad" => 53.0
+        "choir" => 57.0
+        "string" => 57.0
+        "keys" => 62.0
+        "drop" => 74.0
+        _ => 65.0
+    }
+}
+
+/// The keys that one letter of a pattern presses.
+priv fn pressed(name: str, c: Harmony, letter: str, base: u64) -> Vec<u64> fails { Unreadable } {
+    let out: Vec<u64> = []
+    if letter == "x" || letter == "X" || letter == "o" {
+        for s in c.steps { out.push(at_or_over((c.root + s) % 12, base)) }
+        return out
+    }
+    let low = at_or_over(if name == "bass" { c.bass } else { c.root }, base)
+    let root = at_or_over(c.root, low)
+    let n = c.steps.len()
+    out.push(match letter {
+        "1" => low
+        "3" => root + c.steps[1]
+        "5" => root + c.steps[2]
+        "7" => root + (if n > 3 { c.steps[3] } else { 12 })
+        "8" => low + 12
+        "a" => root + 12 + c.steps[1]
+        "b" => root + 12 + c.steps[2]
+        "0" => if c.steps[2] + root >= 12 { root + c.steps[2] - 12 } else { root }
+        _ => fail typo("band.txt: `$letter` is not a letter of a pattern")
+    })
+    out
+}
+
+priv fn line_named(mut c: Chart, name: str) -> u64 fails { Unreadable } {
+    if !among(DRUMS, name) && !among(TUNED, name) { fail typo("band.txt: there is no instrument `$name`; there are${DRUMS.replace("|", " ")}and${TUNED.replace("|", " ")}") }
+    for i in 0..c.lines.len() { if c.lines[i].name == name { return i } }
+    c.lines.push(Line { name: name.clone(), hits: [], desk: Knobs { base: home_of(name) }, ride: [] })
+    c.lines.len() - 1
+}
+
+priv fn letters_of(w: Vec<str>, from: u64) -> str { joined_words(w, from, w.len()).replace(" ", "").replace("|", "") }
+
+/// The first pass gathers chords and settings, the second the notes, so lines may come in any order.
+priv fn parse_chart(text: str) -> Chart fails { Unreadable } {
+    let c = Chart { bpm: 0.0, start: 0.0, bars: Map.new(), lines: [], rests: [] }
+    for l in text.lines() {
+        let w = words_of(l)
+        if w.is_empty() { continue }
+        if !among("|bpm|start|chords|set|ride|play|notes|rest|tone|", w[0]) || w.len() < 2 { fail typo("band.txt: cannot read `$l`") }
+        match w[0] {
+            "bpm" => c.bpm = decimal(w[1])?
+            "start" => c.start = decimal(w[1])?
+            "chords" => {
+                let (a, b) = bars_of(w[1])?
+                let each: Vec<Vec<Harmony>> = []
+                for part in std.text.split(joined_words(w, 2, w.len()), "|") {
+                    let some: Vec<Harmony> = []
+                    for s in std.text.split_whitespace(part) { some.push(chord_of(s)?) }
+                    if !among("|1|2|4|", "${some.len()}") { fail typo("band.txt: a bar holds 1, 2 or 4 chords: `$l`") }
+                    each.push(some)
+                }
+                for bar in a..b + 1 { c.bars.insert(bar, each[(bar - a) % each.len()].clone()) }
+            }
+            "set" => {
+                if w.len() < 4 || w.len() % 2 != 0 { fail typo("band.txt: write `set INSTRUMENT WORD NUMBER ...`, not `$l`") }
+                let i = line_named(mut c, w[1])?
+                for k in 1..w.len() / 2 {
+                    let v = decimal(w[2 * k + 1])?
+                    match w[2 * k] {
+                        "loud" => c.lines[i].desk.loud = v
+                        "side" => c.lines[i].desk.side = clamp(v, -1.0, 1.0)
+                        "room" => c.lines[i].desk.room = v
+                        "echo" => c.lines[i].desk.echo = v
+                        "bright" => c.lines[i].desk.bright = clamp(v, 0.0, 1.0)
+                        "pump" => c.lines[i].desk.pump = clamp(v, 0.0, 1.0)
+                        "base" => c.lines[i].desk.base = clamp(v, 24.0, 96.0)
+                        "short" => c.lines[i].desk.short = clamp(v, 0.0, 0.9)
+                        _ => fail typo("band.txt: there is no `${w[2 * k]}`; there are${BAND_WORDS.replace("|", " ")}")
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if c.bpm < 30.0 || c.bpm > 300.0 { fail typo("band.txt needs `bpm`, 30 to 300") }
+    for l in text.lines() {
+        let w = words_of(l)
+        if w.len() < 2 || !among("|play|notes|rest|ride|", w[0]) { continue }
+        if w.len() < 4 { fail typo("band.txt: `$l` is too short") }
+        let (a, b) = bars_of(w[2])?
+        match w[0] {
+            "play" => play_pattern(mut c, w[1], a, b, letters_of(w, 3))?
+            "notes" => play_notes(mut c, w[1], a, w)?
+            "ride" => {
+                let i = line_named(mut c, w[1])?
+                let v = decimal(w[3])?
+                c.lines[i].ride.push(Point { t: bar_at(c, a.to_f64()), v })
+                c.lines[i].ride.push(Point { t: bar_at(c, b.to_f64() + 1.0), v })
+            }
+            _ => {}
+        }
+    }
+    for l in text.lines() {
+        let w = words_of(l)
+        if w.len() != 4 || w[0] != "tone" { continue }
+        let (a, b) = bars_of(w[2])?
+        let i = line_named(mut c, w[1])?
+        let v = decimal(w[3])?
+        for k in 0..c.lines[i].hits.len() {
+            let t = c.lines[i].hits[k].at + 0.01
+            if t >= bar_at(c, a.to_f64()) && t < bar_at(c, b.to_f64() + 1.0) { c.lines[i].hits[k].tone = v }
+        }
+    }
+    // Rests come last, so that they silence whatever was written.
+    for l in text.lines() {
+        let w = words_of(l)
+        if w.len() < 4 || w[0] != "rest" { continue }
+        let (a, b) = bars_of(w[2])?
+        let p = letters_of(w, 3)
+        if w[1] != "all" { let _ = line_named(mut c, w[1])? }
+        for i in 0..c.lines.len() {
+            if w[1] != "all" && w[1] != c.lines[i].name { continue }
+            let kept: Vec<Hit> = []
+            for h in c.lines[i].hits {
+                let s = ((h.at - bar_at(c, a.to_f64())) / step_of(c) + 0.3).floor()
+                let inside = s >= 0.0 && s < ((b - a + 1) * 16).to_f64()
+                if !inside || p[(s.to_u64() % p.len())..(s.to_u64() % p.len()) + 1] != "x" { kept.push(h.clone()) }
+            }
+            c.lines[i].hits = kept
+        }
+    }
+    c
+}
+
+priv fn play_pattern(mut c: Chart, name: str, a: u64, b: u64, p: str) fails { Unreadable } {
+    let i = line_named(mut c, name)?
+    if p.len() % 8 != 0 { fail typo("band.txt: the pattern `$p` of `$name` has ${p.len()} letters; it needs 16 to a bar, or 8") }
+    let drum = among(DRUMS, name)
+    let step = step_of(c)
+    let total = (b - a + 1) * 16
+    let base = c.lines[i].desk.base.to_u64()
+    let last: f64 = 0.0
+    for s in 0..total {
+        let q = p[s % p.len()..s % p.len() + 1]
+        if q == "." || q == "-" { continue }
+        let bar = a + s / 16
+        let keys: Vec<u64> = if drum {
+            if !among("|x|X|o|", q) { fail typo("band.txt: `$name` is a drum; its pattern has only x, X, o and .") }
+            [base]
+        } else {
+            if c.bars.get_cloned(bar) is .Some(now) { pressed(name, now[(s % 16) * now.len() / 16], q, base)? } else { fail typo("band.txt: bar $bar has no chords, but `$name` plays there") }
+        }
+        let long: u64 = 1
+        while s + long < total && p[(s + long) % p.len()..(s + long) % p.len() + 1] == "-" { long += 1 }
+        for k in keys {
+            let midi = k.to_f64()
+            c.lines[i].hits.push(Hit {
+                at: bar_at(c, a.to_f64()) + s.to_f64() * step, long: long.to_f64() * step * (1.0 - c.lines[i].desk.short), midi,
+                from: if name == "bass" && last > 0.0 { last } else { midi },
+                loud: (if q == "X" { 1.0 } else if q == "o" { 0.45 } else { 0.78 }) / (if keys.len() > 1 { keys.len().to_f64().sqrt() } else { 1.0 }),
+                seed: 1000 * s + 131 * a + k
+            })
+            last = midi
+        }
+    }
+}
+
+/// `notes lead 11 A4/3 ./1 @8 C4+E4/4*0.6`: names with lengths in sixteenths. `+` joins a chord, `@8` jumps to
+/// step 8 after the start of the bar, `*0.6` sets the loudness, and `~` before a note slides into it.
+priv fn play_notes(mut c: Chart, name: str, bar: u64, w: Vec<str>) fails { Unreadable } {
+    let i = line_named(mut c, name)?
+    let at = 0.0
+    let last: f64 = 0.0
+    for k in 3..w.len() {
+        if w[k] == "|" { continue }
+        if w[k].starts_with("@") {
+            at = decimal(w[k][1..w[k].len()].clone())?
+            continue
+        }
+        let two = std.text.split(w[k], "/")
+        if two.len() != 2 { fail typo("band.txt: write a note as A4/3, not `${w[k]}`") }
+        let force = std.text.split(two[1], "*")
+        let long = decimal(force[0])?
+        let loud = if force.len() == 2 { clamp(decimal(force[1])?, 0.0, 1.0) } else { 0.8 }
+        if long <= 0.0 || force.len() > 2 { fail typo("band.txt: `${w[k]}` has no length") }
+        if two[0] != "." {
+            let slide = two[0].starts_with("~")
+            let s = if slide { two[0][1..two[0].len()].clone() } else { two[0].clone() }
+            let first: f64 = 0.0
+            for one in std.text.split(s, "+") {
+                let (key, height) = root_of(one)?
+                let midi = key.to_f64() + 12.0 * (decimal(height)? + 1.0)
+                if first == 0.0 { first = midi }
+                c.lines[i].hits.push(Hit { at: bar_at(c, bar.to_f64()) + at * step_of(c), long: long * step_of(c) * (1.0 - c.lines[i].desk.short), midi, from: if slide && last > 0.0 { last } else { midi }, loud, seed: 7919 * bar + 131 * k + midi.to_u64() })
+            }
+            last = first
+        }
+        at += long
+    }
+}

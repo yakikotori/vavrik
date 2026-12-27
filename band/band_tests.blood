@@ -1,0 +1,81 @@
+namespace vavrik
+
+test "a bar of chords and a pattern become notes on the grid" {
+    let c = parse_chart("bpm 120\nstart 1\nchords 1-2 Am F/C\nplay keys 1 x-------1.......\nplay bass 1 1-......1.......\nset keys base 60\n")?
+    assert c.lines.len() == 2
+    let k = c.lines[0].hits
+    assert k.len() == 4
+    assert k[0].midi == 60.0 || k[0].midi == 69.0
+    assert (k[3].at - 2.0).abs() < 0.000001
+    assert k[3].midi == 65.0
+    let b = c.lines[1].hits
+    // A, then C under the F chord.
+    assert b[0].midi == 33.0 && b[1].midi == 36.0
+    assert (b[0].long - 0.25).abs() < 0.000001
+}
+
+test "a rest silences only its steps" {
+    let c = parse_chart("bpm 120\nplay kick 1-2 x...x...x...x...\nrest all 2 ........xxxxxxxx\n")?
+    assert c.lines[0].hits.len() == 6
+}
+
+test "mistakes in band.txt are refused" {
+    for bad in ["bpm 120\nplay kick 1 x..\n", "bpm 120\nplay flute 1 x.......\n", "bpm 120\nplay bass 1 1.......\n", "bpm 120\nchords 1 H\n", "bpm 120\nplay kick 1 1.......\n", "play kick 1 x.......\n", "bpm 120\nnotes lead 1 A4\n", "bpm 120\nset keys loud\n"] {
+        let refused = false
+        let _ = parse_chart(bad) catch { _ => {
+            refused = true
+            Chart { bpm: 0.0, start: 0.0, bars: Map.new(), lines: [], rests: [] }
+        } }
+        assert refused
+    }
+}
+
+test "every instrument sounds, stays finite and ends in silence" {
+    for name in std.text.split("kick|snare|clap|rim|hat|open|shaker|tom|crash|rise|boom|bass|stab|keys|string|pad|choir|lead|drop", "|") {
+        let y = played(name, Hit { at: 0.0, long: 0.4, midi: 57.0, from: 57.0, loud: 0.8, seed: 3 }, 0.5)
+        let top = 0.0
+        for v in y.l {
+            assert v.to_f64().abs() < 8.0
+            top = most(top, v.to_f64().abs())
+        }
+        assert top > 0.03
+        assert y.l[y.l.len() - 1].to_f64().abs() < 0.01
+    }
+}
+
+/// How well a tone repeats after exactly one period: 1 is in tune.
+priv fn repeats(name: str, midi: f64) -> f64 {
+    let from: u64 = if name == "drop" { 2400 } else { 9600 }
+    let y = played(name, Hit { at: 0.0, long: 0.8, midi, from: midi, loud: 0.8, seed: 3 }, 0.4)
+    let best = 0.0
+    let at = 0.0
+    for k in 0..17u64 {
+        let cents = 5.0 * k.to_f64() - 40.0
+        let lag = 20.0 * RATE / hz(midi + cents / 100.0)
+        let sum = 0.0
+        for i in from..from + 4800 {
+            let p = i.to_f64() + lag
+            let j = p.to_u64()
+            let u = p - j.to_f64()
+            sum += y.l[i].to_f64() * (y.l[j].to_f64() * (1.0 - u) + y.l[j + 1].to_f64() * u)
+        }
+        if sum > best {
+            best = sum
+            at = cents
+        }
+    }
+    at
+}
+
+test "the tuned instruments are in tune" {
+    for midi in [45.0f64, 57.0, 69.0] { for name in ["string", "keys", "lead", "bass"] { assert repeats(name, midi).abs() < 6.0 } }
+    assert repeats("drop", 81.0).abs() < 6.0
+}
+
+test "written chords land on their steps with their loudness" {
+    let c = parse_chart("bpm 120\nnotes stab 2 @4 C4+E4/2*0.5 G4/1 @0 A3/4\ntone stab 2 0.3\n")?
+    let h = c.lines[0].hits
+    assert h.len() == 4
+    assert (h[0].at - 2.5).abs() < 0.000001 && h[1].midi == 64.0 && h[1].loud == 0.5
+    assert (h[2].at - 2.75).abs() < 0.000001 && h[3].at == 2.0 && h[3].tone == 0.3
+}
